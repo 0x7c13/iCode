@@ -307,7 +307,9 @@ class Broker:
 
     def _reap_helper(self, proc: subprocess.Popen) -> None:
         try:
-            proc.wait()
+            code = proc.wait()
+            if code:
+                print("helper exit", proc.pid, code, file=sys.stderr, flush=True)
         finally:
             with _live_lock:
                 self._helpers.discard(proc)

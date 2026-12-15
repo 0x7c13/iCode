@@ -1,0 +1,36 @@
+name: macOS sandbox check
+on:
+  push:
+    branches: ['ci/observe-macos-helper-1215']
+permissions:
+  contents: read
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [repeat, native]
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884
+        with:
+          version: "0.13.7"
+      - run: uv sync --managed-python
+      - run: uv run python -m compileall -q src
+      - run: ./scripts/fetch_rg.sh
+      - if: matrix.case == 'repeat'
+        run: |
+          for i in 1 2 3 4; do
+            uv run python check_repeat.py 110 >"result-$i" 2>&1 &
+          done
+          wait
+          cat result-?
+          ! grep -E 'FAILED|helper error|Traceback' result-?
+      - if: matrix.case == 'native'
+        env:
+          CHRYS_TEST_STALL_DIAGNOSTICS: "1"
+        run: uv run pytest -q --tb=short -r fP --dist=worksteal -n4 -m "not integration and not gc_calibration" tests/foundation/sandbox tests/service/sandbox

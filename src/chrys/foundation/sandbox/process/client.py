@@ -201,7 +201,7 @@ class Runtime:
                 # exit. Their own streams travel with the command slot.
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=None,
                 close_fds=True,
                 start_new_session=True,
             )
