@@ -162,7 +162,14 @@ jobs:
             os: macos
             workers: 4
             skip_typecheck: true
-            pytest_args: tests/foundation tests/service/sandbox tests/service/state tests/service/mutations
+            # Seatbelt and Mac filesystem behaviour need a native runner.
+            # The Shell backend and seccomp run on Linux. Keep both refusal
+            # checks here so an unsupported host never starts or contacts it.
+            pytest_args: >-
+              tests/foundation tests/service/state tests/service/mutations
+              --ignore=tests/foundation/sandbox/test_syscall_filter.py
+              tests/service/sandbox/test_backend.py::test_non_linux_does_not_open_a_connection
+              tests/service/sandbox/test_supervisor.py::test_non_linux_does_not_spawn_the_launcher
           # Keep settings on the third shard to leave headroom for widget tests.
           - label: macos/1/tui
             artifact: macos-tui-1

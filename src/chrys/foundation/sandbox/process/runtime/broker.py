@@ -503,6 +503,7 @@ class Broker:
         finally:
             # Helpers belong to the control client. Command slots have their
             # own sockets and may outlive that client.
+            control.close()
             self.close_helpers()
         # A slot still starting has a command that isn't in ``_live`` yet.
         with _live_lock:
@@ -524,12 +525,10 @@ class Broker:
                 if op == "helper":
                     fd = self.helper(request.get("profile", {}))
                     try:
-                        confine.send(control, {"ok": True}, [fd])
                         # On macOS, closing the last local copy while the socket
                         # is in transit can give the receiver an immediate EOF.
                         # Wait for adoption, not for the helper to start.
-                        if control.recv(1) != confine.FD_RECEIPT:
-                            return
+                        confine.send(control, {"ok": True}, [fd], confirm_fds=True)
                     except OSError:
                         return
                     finally:

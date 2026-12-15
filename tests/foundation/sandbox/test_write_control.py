@@ -228,10 +228,9 @@ def _broker(config: dict) -> tuple[socket.socket, subprocess.Popen]:
 
 def _ask(control: socket.socket, profile: dict) -> dict:
     theirs, keep = socket.socketpair()
-    confine.send(control, {"op": "slot", "profile": profile}, [theirs.fileno()])
-    theirs.close()
-    reply, _ = confine.recv(control)
-    keep.close()
+    with theirs, keep:
+        confine.send(control, {"op": "slot", "profile": profile}, [theirs.fileno()])
+        reply, _ = confine.recv(control)
     assert reply is not None
     return reply
 
@@ -972,7 +971,7 @@ def test_a_command_cannot_mount_a_disk_image_over_a_path(sandbox: Sandbox, home:
 scope = policy.Scope(key="s", roots=(WS,), workdir_root=WS)
 with client.scoped(scope):
     command = ["/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", {str(mountpoint)!r}, {str(image)!r}]
-    done = subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    done = subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout={ENGINE_TURN_TIMEOUT})
     results["attach"] = [done.returncode, done.stdout, done.stderr]
 """,
         )

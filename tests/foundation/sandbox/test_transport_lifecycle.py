@@ -76,7 +76,7 @@ def test_received_fds_close_on_frame_error(case: str, monkeypatch: pytest.Monkey
             if case == "receipt":
                 reader.shutdown(socket.SHUT_WR)
             with pytest.raises((ConnectionError, json.JSONDecodeError)):
-                wire.recv(reader, acknowledge_fds=case == "receipt")
+                wire.recv(reader, confirm_fds=case == "receipt")
             assert len(received) == 1
             for fd in received:
                 with pytest.raises(OSError):
@@ -125,21 +125,25 @@ def test_broker_keeps_helper_socket_open_until_receipt(monkeypatch: pytest.Monke
     client, control = socket.socketpair()
     endpoint, helper = socket.socketpair()
     with client, control, endpoint, helper:
-        fd = os.dup(endpoint.fileno())
-        monkeypatch.setattr(server, "helper", lambda profile: fd)
+        fd = endpoint.fileno()
+        monkeypatch.setattr(server, "helper", lambda profile: endpoint.detach())
         original_recv = socket.socket.recv
         handoffs = []
+        queries = []
+        monkeypatch.setattr(server, "slot_pid", queries.append)
 
         def observe(sock: socket.socket, size: int, *args: int) -> bytes:
             if sock is control and size == 1:
                 # The sender must still own the endpoint when the receiver adopts it.
                 os.fstat(fd)
-                reply, received = confine.recv(client, acknowledge_fds=receipt == wire.FD_RECEIPT)
+                reply, received = confine.recv(client, confirm_fds=receipt == wire.FD_RECEIPT)
                 with socket.socket(fileno=received[0]) as adopted:
                     helper.sendall(b"x")
                     handoffs.append((reply, adopted.recv(1)))
                 if receipt != wire.FD_RECEIPT:
                     client.sendall(receipt)
+                if receipt:
+                    confine.send(client, {"op": "slot_pid", "slot": 17})
                 client.shutdown(socket.SHUT_WR)
             return original_recv(sock, size, *args)
 
@@ -147,6 +151,8 @@ def test_broker_keeps_helper_socket_open_until_receipt(monkeypatch: pytest.Monke
         confine.send(client, {"op": "helper"})
         control.settimeout(ENGINE_TURN_TIMEOUT)
         server._serve_requests(control)
+        assert control.gettimeout() == ENGINE_TURN_TIMEOUT
         assert handoffs == [({"ok": True}, b"x")]
+        assert queries == ([17] if receipt == wire.FD_RECEIPT else [])
         with pytest.raises(OSError):
             os.fstat(fd)

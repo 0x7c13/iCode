@@ -870,8 +870,8 @@ def _add_rule(
 # --------------------------------------------------------------------------- wire
 
 if __package__:  # inside the chrys package
-    from .wire import FD_RECEIPT, HEADER, MAX_FDS, MAX_MESSAGE, recv, send
+    from .wire import HEADER, MAX_FDS, MAX_MESSAGE, recv, send
 else:  # a standalone process: its own directory leads ``sys.path``
-    from wire import FD_RECEIPT, HEADER, MAX_FDS, MAX_MESSAGE, recv, send  # ty: ignore[unresolved-import]
+    from wire import HEADER, MAX_FDS, MAX_MESSAGE, recv, send  # ty: ignore[unresolved-import]
 
-_ = (FD_RECEIPT, HEADER, MAX_FDS, MAX_MESSAGE, recv, send)  # re-exported
+_ = (HEADER, MAX_FDS, MAX_MESSAGE, recv, send)  # re-exported
