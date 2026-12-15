@@ -1,0 +1,80 @@
+name: Verify PR 580 macOS sandbox
+on:
+  push:
+    branches: ['ci/observe-macos-helper-1215']
+permissions:
+  contents: read
+jobs:
+  test_macos:
+    name: Unix shard (${{ matrix.label }})
+    runs-on: macos-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macos/sandbox
+            artifact: macos-sandbox
+            os: macos
+            workers: 2
+            skip_typecheck: true
+            # Seatbelt and Mac filesystem behaviour need a native runner.
+            # The Shell backend and seccomp run on Linux. Keep both refusal
+            # checks here so an unsupported host never starts or contacts it.
+            pytest_args: >-
+              tests/foundation tests/service/state tests/service/mutations
+              --ignore=tests/foundation/sandbox/test_syscall_filter.py
+              tests/service/sandbox/test_backend.py::test_non_linux_does_not_open_a_connection
+              tests/service/sandbox/test_supervisor.py::test_non_linux_does_not_spawn_the_launcher
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: '1dd2907a7d063e7416f7fcf78228ee44642499f2'
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.13.7"
+          prune-cache: true
+          enable-cache: true
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version-file: .python-version
+          allow-prereleases: true
+      - run: uv sync
+      - name: Prewarm src bytecode
+        run: uv run python -m compileall -q -j 4 src
+      - name: Prewarm test collection
+        # Measured on #553: cuts the test step ~90-100s on Linux/Windows, but
+        # costs ~27s on macOS with no test-step payback — skip it there.
+        if: matrix.os != 'macos'
+        run: uv run pytest --collect-only -qq -n 0 -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
+      - name: Cache the vendored ripgrep binary
+        # Keyed by the fetch scripts themselves: a version bump edits their default,
+        # which rotates the key, so nothing here repeats the version.
+        id: rg
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: src/chrys/foundation/vendor/ripgrep
+          key: ripgrep-host-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch_rg.sh', 'scripts/fetch_rg.ps1') }}
+      - name: Fetch ripgrep binary
+        if: steps.rg.outputs.cache-hit != 'true'
+        run: ./scripts/fetch_rg.sh
+      # ``gc_calibration`` tests are slow real-App probes covered by the
+      # scheduled gc-freeze-calibration workflow, not PR CI.
+      - name: Run tests
+        timeout-minutes: 27
+        env:
+          CHRYS_TEST_STALL_DIAGNOSTICS: "1"
+        run: uv run pytest -q --tb=short --durations=20 --dist=worksteal --junitxml=test-results-${{ matrix.artifact }}.xml -n ${{ matrix.workers }} -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
+      - name: Typecheck (ty)
+        # Keep test and type diagnostics independent; run once after tests,
+        # even if they failed, but stop when the workflow is cancelled. A
+        # platform's extra core shards opt out, so the check runs once.
+        if: ${{ !cancelled() && !endsWith(matrix.label, '/tui') && !matrix.skip_typecheck }}
+        run: uv run ty check --error-on-warning src/chrys
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-${{ matrix.artifact }}
+          path: test-results-${{ matrix.artifact }}.xml
+
