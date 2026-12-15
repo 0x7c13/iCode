@@ -28,6 +28,7 @@ jobs:
           allow-prereleases: true
       - run: uv sync
       - run: uv run python -m compileall -q -j 4 src
+      - run: ./scripts/fetch_rg.sh
       - name: Run sandbox and panel regressions
         env:
           CHRYS_TEST_STALL_DIAGNOSTICS: "1"
