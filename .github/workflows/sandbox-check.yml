@@ -1,37 +1,11 @@
-name: Compare sandbox workers on macOS
+name: Verify PR 580
 on:
   push:
     branches: ['ci/observe-macos-helper-1215']
 permissions:
   contents: read
 jobs:
-  compare:
-    runs-on: macos-latest
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: 'ad907539e10c6e5e7e0aca065c3ec1e6ca9eb6ea'
-          fetch-depth: 1
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884
-        with:
-          version: "0.13.7"
-          enable-cache: true
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
-        with:
-          python-version-file: .python-version
-          allow-prereleases: true
-      - run: uv sync
-      - run: uv run python -m compileall -q -j 4 src
-      - name: Compare concurrency with the same runtime
-        env:
-          CHRYS_TEST_STALL_DIAGNOSTICS: "1"
-        run: |
-          set -eu
-          dir=tests/foundation/sandbox
-          for workers in 4 2 2 4; do
-            echo "Comparing workers $workers"
-            uv run pytest -n "$workers" --dist=worksteal -q --durations=20 --junitxml=storage.xml -m "not integration and not gc_calibration" "$dir/test_storage_startup.py::test_real_cli_storage_survives_confinement_and_another_restore" "$dir/test_workflow_integration.py" "$dir/test_boundary_changes.py::test_an_mcp_server_reads_its_own_folders_only" "$dir/test_write_control.py::test_an_mcp_server_writes_its_own_folders_only" "$dir/test_resource_lifetimes.py::test_real_finished_commands_do_not_accumulate_links"
-            uv run python -c 'import xml.etree.ElementTree as e; times=[float(x.get("time")) for x in e.parse("storage.xml").iter("testcase") if "storage_startup" in x.get("classname")]; assert len(times)==12;print("CLI seconds", sum(times))'
-          done
+  ci:
+    uses: ./.github/workflows/ci.yml
+    with:
+      build_ref: '376d764c1528994b7ebd38b807a4c09379a62c20'
