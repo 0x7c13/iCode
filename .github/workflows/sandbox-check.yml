@@ -1,11 +1,35 @@
-name: Verify PR 580
+name: Verify sandbox fixtures and settings on Linux and macOS
 on:
   push:
     branches: ['ci/observe-macos-helper-1215']
 permissions:
   contents: read
 jobs:
-  ci:
-    uses: ./.github/workflows/ci.yml
-    with:
-      build_ref: 'd7cedbfde8760479d99670f46860a148404c5956'
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 'f69d59778ca2a60ebd8bd0c3430cb37f9020cbc5'
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884
+        with:
+          version: "0.13.7"
+          enable-cache: true
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version-file: .python-version
+          allow-prereleases: true
+      - run: uv sync
+      - run: uv run python -m compileall -q -j 4 src
+      - name: Run sandbox and panel regressions
+        env:
+          CHRYS_TEST_STALL_DIAGNOSTICS: "1"
+        run: |
+          uv run pytest -n 2 --dist=worksteal -q --durations=10 -m "not integration and not gc_calibration" tests/foundation/sandbox/test_boundary_changes.py tests/foundation/sandbox/test_write_control.py tests/app/tui/screens/settings/test_dialog.py::test_safety_edits_leave_the_configured_learning_interval_alone tests/app/tui/screens/settings/test_layout.py tests/foundation/config/test_spec.py tests/foundation/config/test_settings_store.py::test_auto_learning_interval_loads_from_user_settings_and_environment tests/foundation/config/test_settings.py::test_panel_labels_are_keyed_by_their_dotted_setting_keys tests/foundation/i18n/test_catalog_oracle.py
