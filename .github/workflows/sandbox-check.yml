@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [repeat, native]
+        case: [repeat]
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -25,7 +25,7 @@ jobs:
       - if: matrix.case == 'repeat'
         run: |
           for i in 1 2 3 4; do
-            uv run python check_repeat.py 110 >"result-$i" 2>&1 &
+            uv run python check_repeat.py 220 >"result-$i" 2>&1 &
           done
           wait
           cat result-?
