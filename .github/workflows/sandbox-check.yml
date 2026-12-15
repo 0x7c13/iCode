@@ -1,0 +1,11 @@
+name: Verify PR 580
+on:
+  push:
+    branches: ['ci/observe-macos-helper-1215']
+permissions:
+  contents: read
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    with:
+      build_ref: 'ad907539e10c6e5e7e0aca065c3ec1e6ca9eb6ea'
