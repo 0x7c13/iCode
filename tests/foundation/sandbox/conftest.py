@@ -114,8 +114,6 @@ class Sandbox:
             timeout=timeout,
             check=False,
         )
-        if "helper error" in proc.stderr:
-            print(self.root, proc.stderr[:3000])
         for line in proc.stdout.splitlines():
             if line.startswith("@@RESULT@@"):
                 return json.loads(line.removeprefix("@@RESULT@@"))

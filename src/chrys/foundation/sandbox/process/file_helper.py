@@ -57,7 +57,6 @@ class FileHelper:
                 if reply is None:
                     raise HelperGone("file helper exited")
             except OSError as exc:
-                print("helper error", repr(exc), self.ready, self.pid, file=__import__("sys").stderr, flush=True)
                 self._close_locked()
                 if isinstance(exc, HelperGone):
                     raise

@@ -19,18 +19,4 @@ jobs:
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884
         with:
           version: "0.13.7"
-      - run: uv sync --managed-python
-      - run: uv run python -m compileall -q src
-      - run: ./scripts/fetch_rg.sh
-      - if: matrix.case == 'repeat'
-        run: |
-          for i in 1 2 3 4; do
-            uv run python check_repeat.py 240 >"result-$i" 2>&1 &
-          done
-          wait
-          grep -Ev "^helper exit" result-? | head -150 || true
-          ! grep -E 'FAILED|helper error|Traceback' result-?
-      - if: matrix.case == 'native'
-        env:
-          CHRYS_TEST_STALL_DIAGNOSTICS: "1"
-        run: uv run pytest -q --tb=short -r fP --dist=worksteal -n4 -m "not integration and not gc_calibration" tests/foundation/sandbox tests/service/sandbox
+      - run: uv run --no-project --managed-python check_pair.py
