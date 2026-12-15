@@ -8,4 +8,4 @@ jobs:
   ci:
     uses: ./.github/workflows/ci.yml
     with:
-      build_ref: '504cac586700f2ac348938021e1605f945b48df5'
+      build_ref: '08ff77464861288a8c548888d7eaf7609a1a9606'
