@@ -17,6 +17,7 @@ import socket
 import struct
 
 HEADER = struct.Struct("!I")
+FD_RECEIPT = b"\x01"
 MAX_FDS = 16
 MAX_MESSAGE = 8 * 1024 * 1024
 
@@ -30,7 +31,7 @@ def send(sock: socket.socket, message: dict, fds: list[int] | tuple[int, ...] = 
         sock.sendall(data[sent:])
 
 
-def recv(sock: socket.socket) -> tuple[dict | None, list[int]]:
+def recv(sock: socket.socket, *, acknowledge_fds: bool = False) -> tuple[dict | None, list[int]]:
     """Receive one framed message; ``(None, [])`` on a clean EOF."""
     head, fds, _flags, _addr = getattr(socket, "recv_fds")(sock, HEADER.size, MAX_FDS)  # noqa: B009 — POSIX-only
     try:
@@ -54,7 +55,12 @@ def recv(sock: socket.socket) -> tuple[dict | None, list[int]]:
             if not chunk:
                 raise ConnectionError("truncated frame body")
             body += chunk
-        return json.loads(body), list(fds)
+        message = json.loads(body)
+        if acknowledge_fds and fds:
+            # Only broker control replies use receipts. A failed acknowledgement
+            # must close the received descriptors just like a malformed frame.
+            sock.sendall(FD_RECEIPT)
+        return message, list(fds)
     except BaseException:
         for fd in fds:
             with contextlib.suppress(OSError):

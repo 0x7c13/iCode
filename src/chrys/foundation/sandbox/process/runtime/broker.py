@@ -525,6 +525,13 @@ class Broker:
                     fd = self.helper(request.get("profile", {}))
                     try:
                         confine.send(control, {"ok": True}, [fd])
+                        # On macOS, closing the last local copy while the socket
+                        # is in transit can give the receiver an immediate EOF.
+                        # Wait for adoption, not for the helper to start.
+                        if control.recv(1) != confine.FD_RECEIPT:
+                            return
+                    except OSError:
+                        return
                     finally:
                         os.close(fd)
                 elif op == "slot":

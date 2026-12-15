@@ -50,7 +50,7 @@ class Broker:
 
     def call(self, message: object, fds: list[int] | None = None) -> tuple[dict, list[int]]:
         confine.send(self.control, message, fds or [])  # type: ignore[arg-type]
-        reply, received = confine.recv(self.control)
+        reply, received = confine.recv(self.control, acknowledge_fds=True)
         assert reply is not None, "the broker went away"
         return reply, received
 
@@ -302,7 +302,7 @@ def test_a_folder_holding_the_floor_cannot_be_renamed_and_granted(sandbox: Sandb
         assert confine.recv(mine)[0]["ok"] is True
         outer.rename(sandbox.root / "moved")
         confine.send(mine, {"op": "helper", "profile": {"mode": "only", "allow": [str(sandbox.root / "moved")]}})
-        reply, fds = confine.recv(mine)
+        reply, fds = confine.recv(mine, acknowledge_fds=True)
         for fd in fds:
             os.close(fd)
         assert reply["ok"] is False and reply.get("refused") is True
@@ -439,13 +439,13 @@ def test_a_floor_path_created_later_is_known_by_identity_too(sandbox: Sandbox) -
         later.mkdir()
         time.sleep(1.1)  # the broker notes the floor again at most once a second
         confine.send(mine, {"op": "helper", "profile": {"mode": "only", "allow": [str(sandbox.root / "ws")]}})
-        _, fds = confine.recv(mine)
+        _, fds = confine.recv(mine, acknowledge_fds=True)
         for fd in fds:
             os.close(fd)
         moved = sandbox.root / "moved-keys"
         later.rename(moved)
         confine.send(mine, {"op": "helper", "profile": {"mode": "only", "allow": [str(moved)]}})
-        reply, fds = confine.recv(mine)
+        reply, fds = confine.recv(mine, acknowledge_fds=True)
         for fd in fds:
             os.close(fd)
         assert reply["ok"] is False and reply.get("refused") is True
