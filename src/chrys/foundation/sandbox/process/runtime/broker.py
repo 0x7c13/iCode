@@ -252,7 +252,7 @@ class Broker:
 
     # ---------------------------------------------------------------- helper
 
-    def helper(self, raw: dict) -> int:
+    def helper(self, raw: dict, endpoint: int) -> None:
         profile = self.check(raw)
         if profile.mode != "only":
             raise Refused("file helpers use 'only' profiles")
@@ -269,10 +269,9 @@ class Broker:
             executable=interpreter,
         )
         script = [self.python, "-I", "-S", os.path.join(_HERE, "helper.py")]
-        mine, theirs = socket.socketpair()
         ruleset = -1
         try:
-            argv = [*script, str(theirs.fileno()), profile.to_json(), self.probe]
+            argv = [*script, str(endpoint), profile.to_json(), self.probe]
             preexec = None
             if confine.PLATFORM == "macos":
                 argv = [_SANDBOX_EXEC, "-p", confine.seatbelt_profile(start), *argv]
@@ -281,7 +280,7 @@ class Broker:
                 preexec = partial(confine.linux_restrict, ruleset, self.syscalls)
             proc = subprocess.Popen(
                 argv,
-                pass_fds=[theirs.fileno()],
+                pass_fds=[endpoint],
                 stdin=subprocess.DEVNULL,
                 close_fds=True,
                 start_new_session=True,
@@ -295,15 +294,9 @@ class Broker:
                 proc.kill()
                 self._reap_helper(proc)
                 raise
-        except BaseException:
-            mine.close()
-            raise
         finally:
-            theirs.close()
             if ruleset >= 0:
                 os.close(ruleset)
-        fd = mine.detach()
-        return fd
 
     def _reap_helper(self, proc: subprocess.Popen) -> None:
         try:
@@ -524,11 +517,10 @@ class Broker:
                     raise Refused("malformed request")
                 op = request.get("op")
                 if op == "helper":
-                    fd = self.helper(request.get("profile", {}))
-                    try:
-                        confine.send(control, {"ok": True}, [fd])
-                    finally:
-                        os.close(fd)
+                    if len(fds) != 1:
+                        raise Refused("helper needs exactly one socket")
+                    self.helper(request.get("profile", {}), fds[0])
+                    confine.send(control, {"ok": True})
                 elif op == "slot":
                     if len(fds) != 1:
                         raise Refused("slot needs exactly one socket")

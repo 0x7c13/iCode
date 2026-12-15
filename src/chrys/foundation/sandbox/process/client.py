@@ -306,16 +306,21 @@ class Runtime:
 
     def _spawn_helper(self, paths: list[str], *, writes: list[str]) -> FileHelper:
         profile = confine.Profile(mode="only", allow=paths, write=writes)
-        reply, fds = self._call_fds({"op": "helper", "profile": json.loads(profile.to_json())})
-        if not reply.get("ok") or not fds:
-            for fd in fds:
-                os.close(fd)
-            if reply.get("refused"):
-                raise SandboxDenied(paths[0] if paths else "", protected=True, reason=reply.get("error", ""))
-            raise confine.ConfineError(reply.get("error", "broker refused to start a file helper"))
-        self._version += 1
-        self.audit("helper_started", paths=paths, write_paths=writes, version=self._version)
-        return FileHelper(socket.socket(fileno=fds[0]), frozenset(paths), self._version, frozenset(writes))
+        mine, theirs = socket.socketpair()
+        try:
+            reply = self._call({"op": "helper", "profile": json.loads(profile.to_json())}, [theirs.fileno()])
+            if not reply.get("ok"):
+                if reply.get("refused"):
+                    raise SandboxDenied(paths[0] if paths else "", protected=True, reason=reply.get("error", ""))
+                raise confine.ConfineError(reply.get("error", "broker refused to start a file helper"))
+            self._version += 1
+            self.audit("helper_started", paths=paths, write_paths=writes, version=self._version)
+            return FileHelper(mine, frozenset(paths), self._version, frozenset(writes))
+        except BaseException:
+            mine.close()
+            raise
+        finally:
+            theirs.close()
 
     # -------------------------------------------------------------- service
 

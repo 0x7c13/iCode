@@ -41,15 +41,6 @@ class FileHelper:
         message, fds = confine.recv(self.sock)
         for fd in fds:
             os.close(fd)
-        if message is None:
-            import select
-            import sys
-            print("EARLY EOF", self.sock.fileno(), self.sock.getsockopt(socket.SOL_SOCKET,socket.SO_ERROR), file=sys.stderr,flush=True)
-            if select.select([self.sock],[],[],2)[0]:
-                print("AFTER EOF",self.sock.recv(4,socket.MSG_PEEK), file=sys.stderr,flush=True)
-                message,fds=confine.recv(self.sock)
-            else:
-                print("NO MORE DATA",file=sys.stderr,flush=True)
         if not message or not message.get("ready"):
             raise HelperGone((message or {}).get("error", "file helper failed to start"))
         self.ready = True

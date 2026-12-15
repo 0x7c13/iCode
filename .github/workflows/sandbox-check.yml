@@ -25,10 +25,10 @@ jobs:
       - if: matrix.case == 'repeat'
         run: |
           for i in 1 2 3 4; do
-            uv run python check_repeat.py 220 >"result-$i" 2>&1 &
+            uv run python check_repeat.py 240 >"result-$i" 2>&1 &
           done
           wait
-          cat result-?
+          grep -Ev "^helper exit" result-? | head -150 || true
           ! grep -E 'FAILED|helper error|Traceback' result-?
       - if: matrix.case == 'native'
         env:
