@@ -1,4 +1,4 @@
-name: Verify balanced CI round 4
+name: Verify balanced CI round 5
 on:
   push:
     branches: ['ci/observe-macos-helper-1215']
@@ -8,4 +8,4 @@ jobs:
   ci:
     uses: ./.github/workflows/ci.yml
     with:
-      build_ref: '525c46ec76f3b9594f679aa22db27967f97edd99'
+      build_ref: '5467362131928de418d92881a7f1e12def054ce1'
