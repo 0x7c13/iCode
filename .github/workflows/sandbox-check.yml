@@ -1,4 +1,4 @@
-name: Verify compact CI round 1
+name: Verify compact CI round 2
 on:
   push:
     branches: ['ci/observe-macos-helper-1215']
