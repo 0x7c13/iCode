@@ -1,4 +1,4 @@
-name: Verify platform CI round 6
+name: Verify platform CI round 7
 on:
   push:
     branches: ['ci/observe-macos-helper-1215']
