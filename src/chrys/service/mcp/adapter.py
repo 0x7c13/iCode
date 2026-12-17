@@ -270,6 +270,18 @@ class MCPAdapter:
         # performed outside the lock so parallel disconnect is preserved.
         self._lock = asyncio.Lock()
 
+    def for_invocation(self) -> MCPAdapter:
+        """Give a child its own leases and progressive tools against the same cache."""
+        return MCPAdapter(
+            bus=self._bus,
+            session_id=self._session_id,
+            cache=self._cache,
+            stdio_cwd=self._stdio_cwd,
+            workspace_roots=self._workspace_roots,
+            session_dir=self._session_dir,
+            reserved_tool_names=self._reserved_tool_names,
+        )
+
     def set_reserved_tool_names(self, reserved_tool_names: Collection[str]) -> None:
         """Replace names reserved from MCP namespace validation.
 
@@ -884,12 +896,24 @@ class MCPAdapter:
         propagate so structural cancellation / shutdown signals are never
         swallowed.
         """
+        import secrets
+        from dataclasses import replace
+
+        from chrys.service.profiles.agents.schema import BoundMCPServer
+
         enabled_configs: list[MCPServerConfig] = []
         for config in configs:
             if not config.enabled:
                 logger.debug("Skipping disabled MCP server '%s'", config.name)
                 continue
+            if isinstance(config, BoundMCPServer):
+                # The acquisition nonce belongs to the connection, never to the profile fingerprint.
+                config = replace(config, activation=secrets.token_hex(16))
             enabled_configs.append(config)
+        if any(isinstance(c, BoundMCPServer) for c in enabled_configs) and len(
+            {c.name for c in enabled_configs}
+        ) != len(enabled_configs):
+            raise ValueError("Duplicate MCP server name in managed profile.")
         self._tool_names_by_server = {}
 
         total = len(enabled_configs)
@@ -941,6 +965,9 @@ class MCPAdapter:
             return tools
 
         results = await asyncio.gather(*(_connect_one(config) for config in enabled_configs))
+        for server in enabled_configs:
+            if isinstance(server, BoundMCPServer) and not server.optional and server.name in self._failures:
+                raise self._failures[server.name]
         self._tool_names_by_server = {
             config.name: self._tool_names_by_server[config.name]
             for config in enabled_configs
