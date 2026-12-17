@@ -702,6 +702,53 @@ def _real_hosts(
     return hosts
 
 
+def test_binding_confirmation_does_not_trust_a_changed_workflow_definition(tmp_path, monkeypatch, capsys):
+    from chrys.foundation.platform import get_platform
+    from chrys.service.plugins.plan import apply_plan, plan_install
+
+    project = make_workdir(tmp_path)
+    _real_hosts(tmp_path, project, monkeypatch)
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]) for _ in range(4)])
+    package = tmp_path / "package"
+    package.mkdir()
+    (package / "icode.plugin.yaml").write_text(
+        "plugin_api: 1\nid: acme/kit\nversion: 1.0.0\ncomponents:\n  workflow/check: {path: check.py}\n",
+        encoding="utf-8",
+    )
+    (package / "check.py").write_text(
+        """from pathlib import Path
+from chrys.workflows import WorkflowBuilder
+
+def check(value):
+    return "ok"
+
+wf = WorkflowBuilder("Review")
+node = wf.python("updated" if Path("new").exists() else "original", check)
+wf.start(node)
+wf.output(node)
+workflow = wf.build()
+""",
+        encoding="utf-8",
+    )
+    config = get_platform().config_dir
+    plan, source = plan_install(config, str(package), scope="user")
+    apply_plan(config, plan, fetched_source=source, confirm_digest=plan.plan_digest)
+    run = ["run", "acme/kit:workflow/check"]
+
+    def digest():
+        assert workflow_cli.main([*run, "--trust"]) == 1
+        message = capsys.readouterr().err
+        assert "acme/kit:workflow/check" in message and "{" not in message
+        return re.search(r"--confirm-bindings ([0-9a-f]{64})", message)[1]
+
+    assert workflow_cli.main([*run, "--trust", "--confirm-bindings", digest()]) == 0
+    capsys.readouterr()
+    (project / "new").touch()
+    changed = digest()
+    assert workflow_cli.main([*run, "--confirm-bindings", changed]) == 1
+    assert "definition changed" in capsys.readouterr().err
+
+
 def test_the_headless_loop_lists_confirms_runs_and_prints_outputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

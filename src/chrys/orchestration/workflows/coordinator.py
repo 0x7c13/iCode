@@ -54,8 +54,9 @@ from chrys.orchestration.workflows.hooks import WorkflowSessionHooks
 from chrys.orchestration.workflows.preview import (
     REJECT_NOT_CONFIRMED,
     REJECT_SPEC_CHANGED,
+    WorkflowPreview,
     WorkflowPreviewError,
-    ledger_entry_for,
+    bind_preview,
     load_workflow,
     materialize_runtime_sdk,
     prepare_workflow_environment,
@@ -607,7 +608,7 @@ class WorkflowCoordinator:
                 REJECT_SESSION_CHANGED, "The workflow session model changed. Reload the session before starting."
             )
         selected = owner.state.model if owner.state is not None else event.target.model
-        settings, model = admission_settings(settings, selected, self._model_registry)
+        settings = admission_settings(settings, selected, self._model_registry)
         discovery = await asyncio.to_thread(discover_workflows, config_dir=config_dir, workdir=workdir)
         source = discovery.find(event.target.workflow_id)
         if source is None:
@@ -624,7 +625,9 @@ class WorkflowCoordinator:
             # Even preparation runs code: the metadata can name an arbitrary interpreter executable.
             # Confirm the bytes before probing it; its fingerprint can only be checked after that probe.
             ledger = await asyncio.to_thread(ConfirmationLedger, ledger_path(config_dir))
-            recorded = ledger.recorded(source.canonical_path, source.source_kind)
+            recorded = ledger.recorded(
+                source.canonical_path, source.source_kind, str(workdir.resolve()), workflow_id=source.workflow_id
+            )
             if recorded is None or recorded.entry_digest != source.source_digest:
                 raise _not_confirmed(source)
         try:
@@ -656,21 +659,45 @@ class WorkflowCoordinator:
         try:
             if event.pins is not None and event.pins.spec_digest != loaded.spec_digest:
                 raise _Rejection(REJECT_SPEC_CHANGED, "The workflow file changed since it was confirmed.")
-            if ledger is not None and not ledger.is_confirmed(
-                ledger_entry_for(source, loaded.load, loaded.spec_digest, environment, title=loaded.manifest["title"])
-            ):
-                raise _not_confirmed(source)
             try:
-                admitted = admit_manifest(
+                admitted = await asyncio.to_thread(
+                    admit_manifest,
                     loaded.manifest,
+                    cwd=str(workdir),
+                    workflow=source.route,
                     agent_registry=self._agent_registry or AgentProfileRegistry(),
                     model_registry=self._model_registry,
                     settings=settings,
                 )
             except AdmissionError as exc:
                 raise _Rejection(exc.code, exc.message) from exc
+            preview = bind_preview(
+                WorkflowPreview(source, environment, loaded.load, loaded.manifest, loaded.spec_digest, workdir),
+                admitted,
+            )
+            digest = preview.binding_digest
+            if (event.pins and event.pins.binding_digest != digest) or (
+                owner.state and owner.state.run_count and owner.state.binding_digest != digest
+            ):
+                raise _Rejection(
+                    REJECT_SPEC_CHANGED, "Workflow plugin bindings changed. Review them and start a new session."
+                )
+            if digest and ledger is None:
+                ledger = await asyncio.to_thread(ConfirmationLedger, ledger_path(config_dir))
+            if ledger is not None and not ledger.is_confirmed(preview.ledger_entry()):
+                raise _not_confirmed(source)
             try:
+                if (
+                    source.plugin
+                    and (await asyncio.to_thread(discover_workflows, config_dir=config_dir, workdir=workdir)).find(
+                        source.workflow_id
+                    )
+                    != source
+                ):
+                    raise ValueError("The workflow plugin changed. Preview it again.")
+                await admitted.prepare_extensions(str(workdir))
                 await owner.prepare(
+                    catalog=admitted.catalog,
                     run_id=execution.run_id,
                     identity=identity,
                     title=admitted.graph.title,
@@ -678,10 +705,12 @@ class WorkflowCoordinator:
                     model_registry=self._model_registry,
                     hooks=self._build_hooks,
                     request_id=event.request_id,
-                    has_agents=bool(admitted.resolved_nodes()),
+                    has_agents=bool(preview.resolved_nodes),
                 )
             except ValueError as exc:
                 raise _Rejection(REJECT_SPEC_CHANGED, str(exc)) from exc
+            owner.require_state().binding_digest = digest
+            model = admitted.default_model or selected
             owner.require_state().model = model
             if self._session.surface is not None:
                 # Written by the admission save below; a discarded admission restores the previous surface.
@@ -711,7 +740,7 @@ class WorkflowCoordinator:
                 store = WorkflowRunStore.open(
                     directory,
                     header=header,
-                    spec=RunSpec(loaded.manifest, asdict(environment), admitted.resolved_nodes()),
+                    spec=RunSpec(loaded.manifest, asdict(environment), preview.resolved_nodes, preview.plugin_bindings),
                     input_text=event.input_text,
                     source=source.source,
                 )

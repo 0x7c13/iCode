@@ -1,12 +1,12 @@
 # Plugins and bundles
 
-A plugin lets your team share skills, shortcuts, agents, models, MCP servers, Python extensions and script Hooks globally or enable them for a single project. For example, you can put your code review guidelines in a skill and add a shortcut that summarizes review findings.
+A plugin lets your team share skills, shortcuts, agents, models, MCP servers, Python extensions, workflows and script Hooks globally or enable them for a single project. For example, you can put your code review guidelines in a skill and add a shortcut that summarizes review findings.
 
 Declare the components in `icode.plugin.yaml`. Run `icode plugin pack` to package the manifest and files into a reproducible **bundle** (`.icode-plugin.zip`). You can install a plugin from a local directory, a local ZIP file, an HTTPS ZIP URL or a Git repository.
 
 Before installing, run `icode plugin validate` to check the manifest and `icode plugin inspect` to review components and dependencies. Neither command runs package code. Choose `user` for global installation or `workdir` for the workspace's primary directory. Use `--out` to preview changes, then confirm and apply them together with `apply`.
 
-Plugin agents, models and tool bindings are available in Chat. If the default plugin agent is disabled, `icode -s` can still restore a session whose saved agent is available. Use native agents, sub-agents and models in workflows. If the plugin registry is missing or unreadable, sessions with active bindings cannot reload, restore or start over in the same working directory with `/new` or `/clear`. Repair the registry before retrying. Sessions using only native components can continue.
+Chat and workflows resolve plugin agents, models and tool bindings in their own working directories. If the default plugin agent is disabled, `icode -s` can still restore a session whose saved agent is available. If the plugin registry is missing or unreadable, sessions with active bindings cannot reload, restore or start over in the same working directory with `/new` or `/clear`. Repair the registry before retrying. Sessions using only native components can continue.
 
 ## Minimal manifest
 
@@ -164,6 +164,36 @@ icode plugin configure acme/check-kit --scope workdir --set strict=true
 Declare `hook/format: {path: hooks/format.yaml, entry: format}` in `components`. In the native Hook file, set `run: {type: script, path: format.py}` on the entry with ID `format`. Put the script at `hooks/format.py`. For the same event and phase, hooks in a package follow declaration order regardless of the order of `--select` options. Hooks default to off. Select one with `--select hook/format`. Blocking and nonblocking execution are supported. Detached processes and durable delivery are unavailable.
 
 Under the component ID in `bindings`, configure `interpreter: {input: python}`, `args` and `env`. If an optional path input is unset, iCode omits its argument and leaves the other arguments in order. Declare the interpreter as an `interpreter` input. Bind credentials through `secret` references in `env`. If an optional interpreter is unset, `.py` scripts use the Python interpreter running iCode. For an unrecognized suffix, bind an interpreter or list a directly executable file in `executable_files`. Dependencies must already be installed. Update and authorize the plugin after changing the script.
+
+## Package a workflow
+
+Map profile names used by the workflow to agents and models in the same package. Disable the default selection for profiles that only the workflow needs.
+
+```yaml
+plugin_api: 1
+id: acme/review-kit
+version: 1.0.0
+components:
+  workflow/check: {path: workflows/check.py}
+  agent/reviewer: {path: reviewer.yaml, default_enabled: false}
+  model/local: {path: local.yaml, default_enabled: false}
+bindings:
+  workflow/check:
+    agents: {Reviewer: {ref: agent/reviewer}}
+    models: {Local: {ref: model/local}}
+```
+
+Use `profile="Reviewer", model="Local"` in the workflow node. To use a separate Python interpreter, declare an input named `python` of type `interpreter` and add `interpreter: {input: python}` to the workflow bindings. Packaged workflows cannot set an interpreter through `[tool.chrys] python`.
+
+After installation, run `icode workflow list` to find the qualified name. Run `icode workflow run acme/review-kit:workflow/check --trust` to review the source, interpreter and workflow definition. Changing the bound interpreter requires confirmation before iCode probes it. Review the components listed, then repeat the command with `--confirm-bindings <digest>`. Native workflows also require confirmation when using plugins. The TUI Info tab shows the working directory and plugin components saved for the selected run. If bindings change, preview again and start a new session.
+
+To attach MCP to the native Code agent in workflow nodes, use `--consumer workflow:Code`. The selector `--consumer Code` applies only to chat.
+
+## Manage and test plugins
+
+In the TUI, enter `/plugins` to list plugins or `/plugins show acme/review-kit` to inspect settings and bindings. Use `/plugins plan ./review-kit --scope workdir` to preview an installation. Use `/plugins install ./review-kit --scope workdir` to review and confirm it. The preview identifies extensions that can call the current model.
+
+Run `icode plugin test acme/review-kit workflow/check` or `/plugins test acme/review-kit workflow/check` to confirm a single test. Loading a workflow executes top-level code without running nodes or recording trust. Substitute an attached component such as `mcp/git` to connect and list its tools. In scripts, preview with `--json` and repeat with `--confirm <digest>`.
 
 ## Package roots and limits
 
