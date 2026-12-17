@@ -861,6 +861,9 @@ def load_settings(
             else SettingOrigin(layer=Source.DEFAULT),
             exported=source.get(MODEL_POINTER_ENV, "").strip(),
         )
+        # A session-local --model outranks file edits without publishing it to child processes.
+        if not session_scoped_model and session_default_model and session_default_model.origin.layer is Source.CLI:
+            edit = None
         if edit is not None:
             values["model_profile"] = edit.value
             provenance[MODEL_POINTER_KEY] = edit.origin

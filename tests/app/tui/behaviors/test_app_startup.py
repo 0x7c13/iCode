@@ -44,6 +44,26 @@ TARGET_SESSION = "0f1e2d3c-4b5a-4968-8776-655443322110"
 MISSING_SESSION = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
 
 
+def test_managed_startup_model_does_not_change_the_process_pointer(monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+
+    from chrys.app.tui.app import _apply_startup_active_model_selection
+    from chrys.service.profiles.models.registry import ModelProfileRegistry
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    monkeypatch.setenv("CHRYS_MODEL_PROFILE", "native")
+    models = ModelProfileRegistry()
+    profile = ModelProfile(id="acme/check:model/local@origin", name="acme/check:model/local")
+    models.managed[profile.id] = profile
+    base = LoadedSettings(settings=Settings(), provenance={})
+    loaded = _apply_startup_active_model_selection(argparse.ArgumentParser(), base, models, profile.name)
+    assert (
+        loaded.session_default_model
+        and loaded.session_default_model.value == loaded.settings.model_profile == profile.id
+    )
+    assert os.environ["CHRYS_MODEL_PROFILE"] == "native"
+
+
 @pytest.mark.parametrize("show_startup_loading", [False, True])
 async def test_main_screen_paints_before_engine_construction(
     tmp_path: Path, show_startup_loading: bool, monkeypatch: pytest.MonkeyPatch

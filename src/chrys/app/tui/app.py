@@ -16,6 +16,7 @@ import inspect
 import logging
 import os
 from collections.abc import Callable
+from dataclasses import replace
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
@@ -91,7 +92,7 @@ from chrys.foundation import platform as chrys_platform
 from chrys.foundation.branding import APP_DISPLAY_NAME, format_app_version_title
 from chrys.foundation.config.errors import ConfigError
 from chrys.foundation.config.process_env import freeze_process_env
-from chrys.foundation.config.runtime_pointer import set_model_pointer
+from chrys.foundation.config.runtime_pointer import SessionDefaultModel, model_selection_revision, set_model_pointer
 from chrys.foundation.config.settings import (
     DEFAULT_AGENT_PROFILE,
     DEFAULT_THEME,
@@ -230,11 +231,18 @@ def _apply_startup_active_model_selection(
         if available:
             error_message = f"{error_message}. Available model profiles: {available}"
         parser.error(error_message)
+    selected = loaded_with_active_model_profile(loaded, profile, Source.CLI)
+    origin = SettingOrigin(layer=Source.CLI)
+    if ":model/" in profile.id:
+        # Keep the selection across reloads without exporting a workdir-bound ID to child processes.
+        return replace(
+            selected, session_default_model=SessionDefaultModel(profile.id, origin, model_selection_revision())
+        )
     # Keep startup --model durable across SettingsReload without writing the
     # user's settings file. ModelConfigScreen may still replace this process-local value
     # later when the user intentionally applies a different active profile.
-    set_model_pointer(profile.id, origin=SettingOrigin(layer=Source.CLI))
-    return loaded_with_active_model_profile(loaded, profile, Source.CLI)
+    set_model_pointer(profile.id, origin=origin)
+    return selected
 
 
 def _restore_terminal_after_run(app: ChrysApp) -> None:
@@ -1744,6 +1752,9 @@ def main(app_cls: type[ChrysApp] = ChrysApp) -> None:
             registry.load_all()
         model_registry = ModelProfileRegistry()
         model_registry.load_all()
+        from chrys.service.plugins.runtime import discover_profiles
+
+        discover_profiles(root, registry, model_registry)
         loaded = _apply_startup_active_model_selection(parser, bootstrap.loaded, model_registry, args.model)
         state_store = JsonFileStateStore()
         session_title_updater = SessionTitleUpdater(bus, state_store)
