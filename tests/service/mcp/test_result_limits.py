@@ -10,16 +10,28 @@ from threading import Event as ThreadEvent
 
 import pytest
 
+from chrys.extensions import Extension, ToolCall, ToolResult
+from chrys.foundation.events.bus import EventBus
+from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
 from chrys.foundation.tool_call_context import get_tool_context, set_tool_context
 from chrys.foundation.tool_kinds import KIND_MCP, get_tool_kind, set_tool_kind
 from chrys.kernel import Content, FunctionTool
+from chrys.kernel.middleware import FunctionInvocationContext
 from chrys.kernel.tools import SyncToolCancelledAfterCompletion
+from chrys.service.agent_middleware import ToolEventMiddleware
+from chrys.service.agent_middleware.events.extension_hooks import ExtensionToolHooks
+from chrys.service.extensions import bind_extension
 from chrys.service.mcp import result_limits
+from chrys.service.mcp._progressive import _ProgressiveMCPExposure
 from chrys.service.mcp.cache import clone_mcp_function_tool
 from chrys.service.mcp.owned import _MCP_PROMPT_TOOL_KEY
 from chrys.service.mcp.result_limits import sanitize_mcp_result_binary, truncate_mcp_result
+from chrys.service.profiles.agents.schema import MCPServerConfig
 from chrys.service.tools.spill import TOOL_RESULTS_DIR_NAME
+from tests.kernel._fakes import _call_response, _result_contents, _stack, _text_response, _user
+from tests.service.extensions._support import extension_build
+from tests.service.mcp._helpers import _FakeCatalogTool
 
 _tokenizer = MixedLanguageTokenizer()
 
@@ -203,3 +215,66 @@ def test_binary_preflight_collapses_aggregate_overflow_once(monkeypatch: pytest.
     assert "between" in texts
     assert sum("binary items omitted" in text for text in texts) == 1
     assert any("2 binary items omitted" in text for text in texts)
+
+
+@pytest.mark.parametrize("progressive", [False, True])
+@pytest.mark.parametrize("multipart", [False, True])
+@pytest.mark.parametrize("replacement", [None, "", "redacted"], ids=["keep", "withhold", "rewrite"])
+async def test_mcp_spills_only_after_approval_of_unchanged_output(
+    tmp_path: Path, progressive: bool, multipart: bool, replacement: str | None
+) -> None:
+    original = await _large_text()
+    image = Content.from_data(b"image", "image/png")
+
+    async def remote() -> str | list[Content]:
+        if multipart:
+            return [image, Content.from_text(original), Content.from_text("last")]
+        return original
+
+    source = FunctionTool(func=remote, name="remote", description="Remote tool")
+    if progressive:
+        exposure = _ProgressiveMCPExposure(
+            MCPServerConfig(name="srv", transport="stdio", command="python", use_progressive_disclosure=True),
+            _FakeCatalogTool([source]),
+            result_cap=250,
+            spill_dir=tmp_path,
+        )
+        tools = exposure.initial_tools
+        load = next(tool for tool in tools if tool.name == "mcp_srv_load_tool")
+        await load.func(FunctionInvocationContext(function=load, arguments={}, tools=tools), tool="remote")
+    else:
+        tools = [clone_mcp_function_tool(source, result_cap=250, spill_dir=tmp_path)]
+
+    extension = Extension()
+    shown: list[tuple[str, bool]] = []
+    spills = tmp_path / TOOL_RESULTS_DIR_NAME
+
+    @extension.after_tool
+    async def review(_call: ToolCall, result: ToolResult) -> str | None:
+        shown.append((result.text, spills.exists()))
+        return replacement
+
+    bound = bind_extension("demo", extension, extension_build(tmp_path))
+    events = ToolEventMiddleware(
+        EventBus(),
+        session_id="s",
+        origin=InvocationOrigin("turn", "s", "turn", None),
+        extension_hooks=ExtensionToolHooks(after=bound.after_tool_hooks),
+    )
+    layer, _wire = _stack([_call_response(("call", "remote", {})), _text_response()])
+    response = await layer.get_response([_user()], options={"tools": tools}, middleware=[events])
+    (result,) = _result_contents(response)
+    ((preview, spilled_during_review),) = shown
+    assert not spilled_during_review
+    assert "truncated" in preview and "saved to" not in preview
+    if replacement is None:
+        (saved,) = spills.glob("mcp_*.txt")
+        assert str(saved.resolve()) in result.result
+        assert saved.read_text(encoding="utf-8") == original + ("\n\nlast" if multipart else "")
+        if multipart:
+            assert result.items[0].uri == image.uri
+    else:
+        assert not spills.exists()
+        assert (replacement or "Result withheld") in result.result
+        assert "HEAD" not in result.result
+        assert bool([item for item in result.items if item.type == "data"]) == (multipart and bool(replacement))

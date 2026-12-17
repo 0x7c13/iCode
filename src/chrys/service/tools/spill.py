@@ -11,9 +11,11 @@ import re
 import stat
 from collections.abc import Callable, Sequence
 from contextlib import suppress
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from chrys.foundation.platform import get_platform
@@ -32,6 +34,9 @@ from chrys.foundation.tool_result_metadata import (
     result_text_without_exit_code,
 )
 from chrys.kernel.tools import SyncToolCancelledAfterCompletion
+
+if TYPE_CHECKING:
+    from chrys.kernel import Content
 
 logger = logging.getLogger(__name__)
 
@@ -194,12 +199,53 @@ def _spill_and_truncate_text(
     return lead + bounded + footer
 
 
-async def bound_result_text(text: str, budget: int, spill_dir: Path | None, prefix: str) -> str:
-    """Bound *text* to *budget* tokens, saving the whole text under *spill_dir* when its notice fits."""
+@dataclass(slots=True)
+class DeferredSpill:
+    """An over-budget result whose full text is saved only once its review commits it."""
+
+    plain: str
+    finalize: Callable[[], str | list[Content]]
+
+
+_deferred_spills: ContextVar[list[DeferredSpill] | None] = ContextVar("deferred_spills", default=None)
+
+
+def open_deferred_spills() -> tuple[list[DeferredSpill], Token[list[DeferredSpill] | None]]:
+    """Start collecting results whose spill file waits for the review of the call about to run."""
+    holder: list[DeferredSpill] = []
+    return holder, _deferred_spills.set(holder)
+
+
+def close_deferred_spills(token: Token[list[DeferredSpill] | None]) -> None:
+    _deferred_spills.reset(token)
+
+
+def defer_spill(plain: str, finalize: Callable[[], str | list[Content]]) -> bool:
+    """Queue a spill for unchanged text if the current invocation reviews results."""
+    holder = _deferred_spills.get()
+    if holder is None:
+        return False
+    holder.append(DeferredSpill(plain, finalize))
+    return True
+
+
+async def bound_result_text_deferred(text: str, budget: int, spill_dir: Path | None, prefix: str) -> str:
+    """Show reviewers the bounded text before saving any original output."""
     plain = truncate_output(text, budget)
     if plain == text:
         return text
-    return await run_spill_finalizer(_spill_and_bound_result_text, text, budget, spill_dir, prefix, plain)
+    finalize = partial(_spill_and_bound_result_text, text, budget, spill_dir, prefix, plain)
+    return plain if defer_spill(plain, finalize) else await run_spill_finalizer(finalize)
+
+
+async def commit_deferred_spills(holder: list[DeferredSpill], committed: str) -> str | list[Content]:
+    """Save only an unchanged result, preserving its content order and attachments."""
+    pending = list(holder)
+    holder.clear()
+    for item in pending:
+        if committed == item.plain:
+            return await run_spill_finalizer(item.finalize)
+    return committed
 
 
 def _spill_and_bound_result_text(text: str, budget: int, spill_dir: Path | None, prefix: str, plain: str) -> str:
