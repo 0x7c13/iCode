@@ -427,6 +427,7 @@ async def test_tool_event_middleware_hook_denial_is_not_public_approval_rejectio
     assert "approval" not in results[0].metadata
     assert manager.after_payloads[0]["result"] == {
         "text": "Error: blocked by policy",
+        "image_count": 0,
         "duration_ms": 0,
         "error": False,
         "failed": True,
@@ -1085,7 +1086,12 @@ async def test_failed_tool_call_merges_after_and_error_hook_decisions() -> None:
             ),
         }
     )
-    decision = await fire_after_tool_hooks(
+    _, _, decision = await fire_after_tool_hooks(
+        context=FunctionInvocationContext(FunctionTool(name="read_file"), {}),
+        raised_text="Error: failed",
+        deferred_spills=[],
+        extension_hooks=None,
+        metadata={},
         manager=manager,  # type: ignore[arg-type]
         session_id="s1",
         profile_name="Code",
