@@ -151,7 +151,7 @@ def checkpoint(state: dict[str, Any], instances: dict[BoundRuntime, Any], events
             data = snapshot()
             if not isinstance(data, bytes) or len(data) > MAX_BYTES:
                 raise ValueError("snapshot() must return at most 1 MiB of bytes")
-            blobs[bound.extension_id] = base64.b64encode(data).decode("ascii")
+            blobs[bound.state_key] = base64.b64encode(data).decode("ascii")
         # A synchronous snapshot can read a cancelled Future, but cannot be
         # interrupted by the host at an await point.
         except Exception, SystemExit, asyncio.CancelledError:
@@ -163,6 +163,7 @@ def checkpoint(state: dict[str, Any], instances: dict[BoundRuntime, Any], events
         "history": _digest(state),
         "instances": blobs,
         "version": events.version if events else None,
+        **({"managed_observers": events.managed_observers} if events and events.managed_observers else {}),
         **(events.history if events else EventHistory()).snapshot(),
     }
 

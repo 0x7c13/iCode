@@ -1792,7 +1792,7 @@ class SessionHistoryManager:
                     oversized.extend(
                         OversizedImage(message, item, item.uri)
                         for item in content.items or ()
-                        if _inline_image_over(item, max_bytes)
+                        if not item.additional_properties.get("extension_image") and _inline_image_over(item, max_bytes)
                     )
         return oversized
 

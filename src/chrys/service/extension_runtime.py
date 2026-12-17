@@ -40,6 +40,12 @@ class BoundRuntime:
     context: ToolContext
     required: bool
     tool_names: tuple[str, ...]
+    authorization: str = ""
+
+    @property
+    def state_key(self) -> str:
+        """The public binding survives reauthorization, but the old instance state does not."""
+        return f"{self.extension_id}#{self.authorization}" if self.authorization else self.extension_id
 
     def instance(self) -> Any:
         scope = current_extension_scope.get()
@@ -156,9 +162,7 @@ class ExtensionScope:
                     try:
                         if runtime.extension_id in self.handoff.blocked:
                             raise RuntimeError("the previous instance did not close cleanly")
-                        instance = await runtime.open(
-                            origin, extension_state.snapshot_for(record, runtime.extension_id)
-                        )
+                        instance = await runtime.open(origin, extension_state.snapshot_for(record, runtime.state_key))
                     except (Exception, SystemExit) as exc:
                         reason = f"runtime activation failed: {type(exc).__name__}: {exc}"
                         if runtime.required:

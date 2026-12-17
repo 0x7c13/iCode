@@ -331,6 +331,23 @@ async def build_agent(
                 admission=plugin_admission,
             ):
                 raise ValueError("Plugin bindings changed. Reload the agent.")
+            from chrys.service.plugins.bindings import consumer_name
+            from chrys.service.plugins.managed_extensions import prepare_extensions
+            from chrys.service.plugins.managed_hooks import merge_managed_hooks
+
+            selection = plugin_admission.selection
+            names = [
+                consumer_name(selection.agent),
+                *(consumer_name(selection.agent, child) for child in selection.children),
+            ]
+            await prepare_extensions(
+                [item for name in names for item in plugin_catalog.extensions.get(name, ())], str(primary_cwd)
+            )
+            manager = merge_managed_hooks(
+                staged.hook_manager, plugin_catalog.hooks, str(primary_cwd), active=target.hook_manager
+            )
+            if manager is not staged.hook_manager:
+                staged = replace(staged, hook_manager=manager)
         judge_fallback = resolve_for_agent(model_registry, staged.loaded.settings, profile)
         judge_profile = resolve_judge_profile(model_registry, staged.loaded.settings, judge_fallback)
         judge_session_id = derive_llm_route_session_id(
