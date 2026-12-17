@@ -1142,6 +1142,10 @@ class HookManager:
 
     # ── internals ────────────────────────────────────────────────────
 
+    async def _prepare_hook(self, hook: HookConfig, payload: dict[str, Any]) -> HookConfig | HookResult:
+        """Resolve a queued hook just before launch, or return its refusal."""
+        return hook
+
     async def _run_blocking(
         self,
         hook: HookConfig,
@@ -1172,11 +1176,16 @@ class HookManager:
             # quick store (the TUI defers its render), or it delays every
             # run queued behind this one.
             await self._report(self._take_slot(run))
-            # Checked last, with no wait before the start: nothing can withdraw it in between.
             if operation is not None and not operation.pending:
                 return None
+            prepared = await self._prepare_hook(hook, payload)
+            # The session may have ended while a managed hook verified its grant.
+            if operation is not None and not operation.pending:
+                return None
+            if isinstance(prepared, HookResult):
+                return prepared
             run.output = HookResult(hook_id=hook.id, exit_code=None)
-            return await self._runner.run_and_wait(hook, payload, payload_text=run.payload_text, result=run.output)
+            return await self._runner.run_and_wait(prepared, payload, payload_text=run.payload_text, result=run.output)
 
     def _drop_withdrawn_job(self, job: OutboxJob | None, operation: HookOperation | None) -> None:
         """End *job*, written for *operation* and never handed to a run, when the operation was withdrawn.
@@ -1401,10 +1410,14 @@ class HookManager:
                     if trace is not None:
                         trace.finished_soon(outcome=HookOutcome.CANCELLED)
                     return HookResult(hook_id=hook.id, exit_code=None)
-                run.output = HookResult(hook_id=hook.id, exit_code=None)
-                result = await self._runner.run_and_wait(
-                    hook, payload, payload_text=run.payload_text, result=run.output
-                )
+                prepared = await self._prepare_hook(hook, payload)
+                if isinstance(prepared, HookResult):
+                    result = prepared
+                else:
+                    run.output = HookResult(hook_id=hook.id, exit_code=None)
+                    result = await self._runner.run_and_wait(
+                        prepared, payload, payload_text=run.payload_text, result=run.output
+                    )
         except asyncio.CancelledError:
             if job is not None and hook.execution.delivery == "durable":
                 logger.info(

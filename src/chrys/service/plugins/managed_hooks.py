@@ -37,7 +37,7 @@ from chrys.foundation.platform.script_commands import build_script_command
 from chrys.service.hooks.events import GATED_EVENTS, HookEvent
 from chrys.service.hooks.loader import HooksConfigError, parse_hooks_dict
 from chrys.service.hooks.manager import HookManager
-from chrys.service.hooks.runner import HookResult, HookRunner
+from chrys.service.hooks.runner import HookResult
 from chrys.service.hooks.schema import HookConfig, HookRun, HookSettings, MergedHooksFile
 from chrys.service.plugins.errors import ManifestError, StateError, StoreCorruptionError
 from chrys.service.plugins.manifest import ComponentSpec, PluginManifest, load_yaml_strict
@@ -389,7 +389,7 @@ class ManagedTarget:
 
 @dataclass
 class ManagedHookConfig(HookConfig):
-    """A hook that only the managed runner starts."""
+    """A hook resolved by the managed hook manager at dispatch."""
 
     managed: ManagedTarget | None = None
     scope: str = "workdir"
@@ -465,7 +465,7 @@ def _build(node: dict[str, Any], root: Path, grant_id: str, cwd: str) -> Managed
     return ManagedHookConfig(
         id=hook.id,
         event=hook.event,
-        # Never runnable by a plain runner: only the managed runner derives the real command.
+        # The real command is resolved only after the manager verifies the grant.
         run=HookRun(type="command", argv=["managed-hook-needs-managed-runner"]),
         execution=hook.execution,
         match=hook.match,
@@ -633,34 +633,14 @@ def _authorize(target: ManagedTarget, hook: HookConfig, payload: dict[str, Any])
     )
 
 
-class _ManagedRunner(HookRunner):
-    async def run_and_wait(
-        self,
-        hook: HookConfig,
-        payload: dict[str, Any],
-        *,
-        payload_text: str | None = None,
-        result: HookResult | None = None,
-    ) -> HookResult:
-        if not isinstance(hook, ManagedHookConfig) or hook.managed is None:
-            return await super().run_and_wait(hook, payload, payload_text=payload_text, result=result)
-        if result is None:
-            result = HookResult(hook_id=hook.id, exit_code=None)
-        try:
-            derived = await asyncio.to_thread(_authorize, hook.managed, hook, payload)
-        except _Refused as exc:
-            result.exit_code = None
-            result.stderr = str(exc)
-            return result
-        return await super().run_and_wait(derived, payload, payload_text=payload_text, result=result)
-
-
 class _ManagedHookManager(HookManager):
-    """A manager whose managed hooks start only through :class:`_ManagedRunner`."""
-
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self._runner = _ManagedRunner(hooks_dir=self.hooks_dir)
+    async def _prepare_hook(self, hook: HookConfig, payload: dict[str, Any]) -> HookConfig | HookResult:
+        if not isinstance(hook, ManagedHookConfig) or hook.managed is None:
+            return hook
+        try:
+            return await asyncio.to_thread(_authorize, hook.managed, hook, payload)
+        except _Refused as exc:
+            return HookResult(hook_id=hook.id, exit_code=None, stderr=str(exc))
 
     def carry_over(self, old: HookManager) -> None:
         self.confirmations = old.confirmations

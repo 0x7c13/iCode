@@ -4,19 +4,20 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from chrys.service.hooks.events import HookEvent
 from chrys.service.hooks.loader import merge_hooks_files
 from chrys.service.hooks.manager import HookManager
-from chrys.service.hooks.runner import HookResult
+from chrys.service.hooks.operation import HookOperation
+from chrys.service.hooks.runner import HookResult, HookRunner
 from chrys.service.hooks.schema import HooksFile
 from chrys.service.plugins import managed_hooks as mh
 from chrys.service.plugins.errors import ManifestError
@@ -237,7 +238,7 @@ def test_authorize_resolves_secret_only_at_dispatch(tmp_path: Path, monkeypatch:
     assert derived.run.env["API_TOKEN"] == "Bearer s3cret"
     assert derived.run.args == ["--fast"]
     monkeypatch.setenv("UNDECLARED_API_KEY", "do-not-pass")
-    runner = mh.HookRunner(hooks_dir=tmp_path / "hooks")
+    runner = HookRunner(hooks_dir=tmp_path / "hooks")
     invocation = runner._build_invocation(derived, {"cwd": str(tmp_path)})
     try:
         assert invocation.env["API_TOKEN"] == "Bearer s3cret"
@@ -275,22 +276,40 @@ def test_effective_check_is_cached_per_state_revision(tmp_path: Path, monkeypatc
     assert len(calls) == 1
 
 
-def test_runner_reports_refusal_instead_of_spawning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    target = _target(tmp_path)
+async def test_manager_reports_refusal_instead_of_spawning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _effective(monkeypatch, tmp_path, active=False)
-    runner = mh._ManagedRunner(hooks_dir=tmp_path / "hooks")
-
-    result = asyncio.run(runner.run_and_wait(_hook(target), {"cwd": str(tmp_path)}))
-
+    manager = mh.merge_managed_hooks(None, [(_compiled(), tmp_path, "g1")], str(tmp_path))
+    assert manager is not None
+    result = await manager._prepare_hook(manager.file.hooks[0], {"cwd": str(tmp_path)})
     assert isinstance(result, HookResult)
     assert result.exit_code is None
     assert "grant" in result.stderr
 
 
-def test_manager_always_uses_checking_runner(tmp_path: Path) -> None:
-    merged = mh.merge_managed_hooks(None, [(_compiled(), tmp_path, "g1")], str(tmp_path))
-    assert merged is not None
-    assert isinstance(merged._runner, mh._ManagedRunner)
+async def test_withdrawal_during_hook_authorization_prevents_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _target(tmp_path)
+    _effective(monkeypatch, tmp_path, active=True)
+    manager = mh.merge_managed_hooks(None, [(_compiled(), tmp_path, "g1")], str(tmp_path))
+    assert manager is not None
+    operation = HookOperation(subject="tool", session_id="s", tool_name="demo")
+    prepare = manager._prepare_hook
+
+    async def withdraw(hook: mh.HookConfig, payload: dict[str, Any]) -> mh.HookConfig:
+        prepared = await prepare(hook, payload)
+        assert isinstance(prepared, mh.HookConfig)
+        operation.invalidate("hooks_closed", closing_hooks=True)
+        return prepared
+
+    launch = AsyncMock()
+    monkeypatch.setattr(manager, "_prepare_hook", withdraw)
+    monkeypatch.setattr(manager._runner, "run_and_wait", launch)
+    decision = await manager.fire(
+        HookEvent.BEFORE_TOOL_CALL, {"tool": {"name": "demo", "args": {}}}, operation=operation
+    )
+    assert decision.invalidated
+    launch.assert_not_awaited()
 
 
 def test_rebuild_replaces_managed_hooks_and_keeps_native(tmp_path: Path) -> None:

@@ -5000,14 +5000,16 @@
       "HookManager._run_async_tracked_inner": [
         ["async_context", "async with self._sem", "unresolved"],
         ["wrapper", "await self._report(self._take_slot(run))", "unresolved", "chrys.service.hooks.manager.HookManager._report"],
-        ["awaitable", "await self._runner.run_and_wait(hook, payload, payload_text=run.payload_text, result=run.output)", "unresolved"],
+        ["awaitable", "await self._prepare_hook(hook, payload)", "unresolved"],
+        ["awaitable", "await self._runner.run_and_wait(prepared, payload, payload_text=run.payload_text, result=run.output)", "unresolved"],
         ["wrapper", "await self._report_end(changed, trace, outcome=outcome, exit_code=result.exit_code, timed_out=result.timed_out)", "unresolved", "chrys.service.hooks.manager.HookManager._report_end"]
       ],
       "HookManager._run_blocking": [
         ["wrapper", "await self._report(self._queue_run(hook, run, waited_at=waited_at))", "unresolved", "chrys.service.hooks.manager.HookManager._report"],
         ["async_context", "async with self._sem", "unresolved"],
         ["wrapper", "await self._report(self._take_slot(run))", "unresolved", "chrys.service.hooks.manager.HookManager._report"],
-        ["awaitable", "await self._runner.run_and_wait(hook, payload, payload_text=run.payload_text, result=run.output)", "unresolved"]
+        ["awaitable", "await self._prepare_hook(hook, payload)", "unresolved"],
+        ["awaitable", "await self._runner.run_and_wait(prepared, payload, payload_text=run.payload_text, result=run.output)", "unresolved"]
       ],
       "HookManager._run_blocking_passes": [
         ["wrapper", "await self._run_one_blocking(hook, envelope, decision, dispatch)", "unresolved", "chrys.service.hooks.manager.HookManager._run_one_blocking"],
@@ -5689,10 +5691,8 @@
       ]
     },
     "chrys.service.plugins.managed_hooks": {
-      "_ManagedRunner.run_and_wait": [
-        ["awaitable", "await super().run_and_wait(hook, payload, payload_text=payload_text, result=result)", "unresolved"],
-        ["thread_pool", "await asyncio.to_thread(_authorize, hook.managed, hook, payload)", "unresolved"],
-        ["awaitable", "await super().run_and_wait(derived, payload, payload_text=payload_text, result=result)", "unresolved"]
+      "_ManagedHookManager._prepare_hook": [
+        ["thread_pool", "await asyncio.to_thread(_authorize, hook.managed, hook, payload)", "unresolved"]
       ]
     },
     "chrys.service.profiles.agents.serializer": {
