@@ -1,0 +1,271 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Workflow nodes resolve one scoped catalog, with private dependencies and explicit role grants."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from chrys.foundation.config.settings import Settings
+from chrys.foundation.platform import get_platform
+from chrys.service.llm.clients import verify_bound_model_admission
+from chrys.service.plugins.bindings import BindingEdit
+from chrys.service.plugins.plan import apply_plan, plan_configure, plan_disable, plan_install
+from chrys.service.plugins.runtime import prepare_profiles
+from chrys.service.profiles.agents.registry import AgentProfileRegistry
+from chrys.service.profiles.agents.schema import AgentProfile, BoundAgentProfile, BoundMCPServer, ModelConfig
+from chrys.service.profiles.models.registry import ModelProfileRegistry
+from chrys.service.profiles.models.schema import BoundModelProfile, ModelProfile
+from chrys.service.workflows.admission import REJECT_AGENT_PROFILE_MISSING, AdmissionError, admit_manifest
+from chrys.service.workflows.sdk import WorkflowBuilder
+
+
+def _install(tmp_path: Path, manifest: str, **files: str) -> Path:
+    directory = get_platform().config_dir
+    package = tmp_path / "package"
+    package.mkdir()
+    for file, content in {
+        "icode.plugin.yaml": "plugin_api: 1\nid: acme/flow\nversion: 1.0.0\n" + manifest,
+        **files,
+    }.items():
+        (package / file).parent.mkdir(parents=True, exist_ok=True)
+        (package / file).write_text(content, encoding="utf-8", newline="\n")
+    plan, source = plan_install(directory, str(package), scope="user")
+    apply_plan(directory, plan, fetched_source=source, confirm_digest=plan.plan_digest)
+    return directory
+
+
+def test_unsupported_model_skips_only_dependent_workflows(tmp_path: Path) -> None:
+    from chrys.foundation.models.plugins import USER_SCOPE_KEY
+    from chrys.service.plugins.errors import UnsupportedFeatureError
+    from chrys.service.plugins.plan import plan_enable
+    from chrys.service.plugins.state import load_state
+
+    directory = _install(
+        tmp_path,
+        """components:
+  shortcut/help: {path: help.md}
+  workflow/direct: {path: main.py}
+  workflow/indirect: {path: main.py}
+  agent/reviewer: {path: reviewer.yaml, default_enabled: false}
+  model/future: {path: future.yaml, default_enabled: false, requires_features: [future-model]}
+bindings:
+  workflow/direct:
+    models: {Local: {ref: model/future}}
+  workflow/indirect:
+    agents: {Reviewer: {ref: agent/reviewer}}
+  agent/reviewer:
+    model: {ref: model/future}
+""",
+        **{
+            "help.md": "Explain the review.\n",
+            "main.py": "pass\n",
+            "reviewer.yaml": "name: Reviewer\ninstructions: Review.\n",
+            "future.yaml": "name: Local\nprovider: mock\n",
+        },
+    )
+    assert load_state(directory).activations[USER_SCOPE_KEY]["acme/flow"].selected_roots == ("shortcut/help",)
+    with pytest.raises(UnsupportedFeatureError, match="model/future"):
+        plan_enable(directory, "acme/flow", scope="user", selected_roots=("shortcut/help", "workflow/direct"))
+
+
+async def test_private_workflow_agent_model_and_child(tmp_path: Path) -> None:
+    directory = _install(
+        tmp_path,
+        """components:
+  workflow/main: {path: main.py}
+  agent/reviewer: {path: reviewer.yaml, default_enabled: false}
+  agent/helper: {path: helper.yaml, default_enabled: false}
+  model/local: {path: local.yaml, default_enabled: false}
+  extension/lint: {path: lint.py, runtime: host, exports: {tools: [missing]}}
+bindings:
+  workflow/main:
+    agents: {Reviewer: {ref: agent/reviewer}}
+    models: {Local: {ref: model/local}}
+  agent/reviewer:
+    model: {ref: model/local}
+    sub_agents: [{ref: agent/helper}]
+  agent/helper:
+    extensions: [{ref: extension/lint}]
+""",
+        **{
+            "main.py": "pass\n",
+            "reviewer.yaml": "name: Reviewer\ninstructions: Review.\n",
+            "helper.yaml": "name: Helper\ninstructions: Help.\n",
+            "local.yaml": "name: Local\nprovider: mock\n",
+            "lint.py": "from chrys.extensions import Extension\nextension = Extension()\n",
+        },
+    )
+    wf = WorkflowBuilder("admit")
+    review = wf.agent("review", profile="Reviewer", model="Local")
+    wf.start(review)
+    wf.output(review)
+    agents = AgentProfileRegistry()
+    agents.register(AgentProfile(name="Reviewer"))
+    models = ModelProfileRegistry()
+    workflow = wf.build()
+    admitted = admit_manifest(
+        workflow.manifest(),
+        cwd=str(tmp_path),
+        workflow="acme/flow:workflow/main",
+        agent_registry=agents,
+        model_registry=models,
+        settings=Settings(model_profile="removed:model/unused"),
+    )
+    assert set(admitted.plugin_pins) == {"node:review"}
+    assert set(admitted.binding_summary["node:review"]) == {
+        "acme/flow:agent/reviewer",
+        "acme/flow:model/local",
+        "acme/flow:agent/helper",
+        "acme/flow:extension/lint",
+    }
+    binding = admitted.binding("review")
+    assert binding.agent.name == "acme/flow:agent/reviewer"
+    assert isinstance(binding.model, BoundModelProfile)
+    # The node overrides its agent's private model. Auxiliary clients must recheck the same workflow grants.
+    await verify_bound_model_admission(binding.model)
+    # A run snapshot exposes the ID, not permission to reuse the workflow's private alias.
+    other = AgentProfile(name="Other", model=ModelConfig(binding.model.id))
+    for catalog in (None, admitted.catalog):
+        with pytest.raises(ValueError, match="bound model is unavailable"):
+            prepare_profiles(str(tmp_path), other, agents, models, Settings(), catalog=catalog)
+    assert binding.agent_registry is not None
+    helper = binding.agent_registry.get("acme/flow:agent/helper")
+    assert isinstance(helper, BoundAgentProfile) and helper.managed_extensions
+    # A child is callable by its parent only. Its internal path is not a workflow alias.
+    direct = workflow.manifest()
+    direct["nodes"][0]["agent"]["profile"] = "Reviewer/sub_agents:acme/flow:agent/helper"
+    with pytest.raises(AdmissionError) as error:
+        admit_manifest(
+            direct,
+            cwd=str(tmp_path),
+            workflow="acme/flow:workflow/main",
+            agent_registry=agents,
+            model_registry=models,
+            settings=Settings(),
+        )
+    assert error.value.code == REJECT_AGENT_PROFILE_MISSING
+    assert not agents.managed and not models.managed
+    # Even a child extension must be ready before the first node runs.
+    with pytest.raises(ValueError, match="Cannot load"):
+        await admitted.prepare_extensions(str(tmp_path))
+    disable = plan_disable(directory, "acme/flow", scope="user")
+    apply_plan(directory, disable, confirm_digest=disable.plan_digest)
+    with pytest.raises(ValueError, match="bindings changed"):
+        await admitted.prepare_extensions(str(tmp_path))
+    with pytest.raises(ValueError, match="bindings changed"):
+        await verify_bound_model_admission(binding.model)
+
+
+def test_chat_and_workflow_attachments_are_independent(tmp_path: Path) -> None:
+    directory = _install(
+        tmp_path,
+        "components:\n  mcp/git: {path: git.yaml}\n",
+        **{"git.yaml": "name: git\ntransport: http\nurl: https://git.example.org/mcp\n"},
+    )
+    agents = AgentProfileRegistry()
+    agents.load_builtins()
+    models = ModelProfileRegistry()
+    models.register(ModelProfile(id="local", name="Local", provider="mock"))
+    wf = WorkflowBuilder("admit")
+    node = wf.agent("check", profile="Code", model="local")
+    wf.start(node)
+    wf.output(node)
+    manifest = wf.build().manifest()
+    for consumer in ("Code", "workflow:Code"):
+        plan = plan_configure(
+            directory,
+            "acme/flow",
+            scope="user",
+            bindings=BindingEdit(consumer=consumer, attach=("mcp=mcp/git",)),
+        )
+        apply_plan(directory, plan, confirm_digest=plan.plan_digest)
+        admitted = admit_manifest(
+            manifest, cwd=str(tmp_path), agent_registry=agents, model_registry=models, settings=Settings()
+        )
+        servers = [s for s in admitted.binding("check").agent.tools.mcp if isinstance(s, BoundMCPServer)]
+        assert len(servers) == (1 if consumer == "workflow:Code" else 0)
+        assert bool(admitted.plugin_pins) == bool(servers)
+
+
+async def test_hook_grants_cover_python_only_runs_and_skills_follow_agent_nodes(tmp_path: Path) -> None:
+    from chrys.service.skills.adapter import create_skills_provider
+
+    _install(
+        tmp_path,
+        """components:
+  skill/guide: {path: guide}
+  hook/format: {path: hooks.yaml, entry: format, default_enabled: true}
+""",
+        **{
+            "guide/SKILL.md": "---\nname: guide\ndescription: How to review.\n---\nReview carefully.\n",
+            "guide/reference.md": "Checklist\n",
+            "hooks.yaml": """version: 1
+hooks:
+  - id: format
+    event: before_tool_call
+    run: {type: script, path: format.py}
+    execution: {mode: blocking}
+""",
+            "format.py": "pass\n",
+        },
+    )
+    agents = AgentProfileRegistry()
+    agents.register(AgentProfile(name="Reviewer"))
+    models = ModelProfileRegistry()
+    models.register(ModelProfile(id="local", name="Local", provider="mock"))
+    for python_only in (True, False):
+        wf = WorkflowBuilder("admit")
+        node = wf.python("check", lambda text: text) if python_only else wf.agent("check", profile="Reviewer")
+        wf.start(node)
+        wf.output(node)
+        admitted = admit_manifest(
+            wf.build().manifest(),
+            cwd=str(tmp_path),
+            agent_registry=agents,
+            model_registry=models,
+            settings=Settings(model_profile="local"),
+        )
+        assert admitted.binding_summary["hooks"] == ["acme/flow:hook/format"]
+        await admitted.prepare_extensions(str(tmp_path))
+        if python_only:
+            assert set(admitted.plugin_pins) == {"hooks"}
+            continue
+        binding = admitted.binding("check")
+        assert admitted.binding_summary["skills"] == ["acme/flow:skill/guide"]
+        assert binding.managed_skills[0].resources == (("reference.md", b"Checklist\n"),)
+        provider, _ = await create_skills_provider(binding.agent.skills, managed_snapshot=binding.managed_skills)
+        assert provider is not None and provider.managed_pins() == (binding.managed_skills[0].pin,)
+
+
+async def test_dynamic_mcp_probe_enumerates_the_catalog_without_progressive_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from chrys.orchestration.plugin_test import preview_test, run_test
+    from chrys.service.mcp.adapter import MCPAdapter
+
+    directory = _install(
+        tmp_path,
+        "components:\n  mcp/git: {path: git.yaml}\n",
+        **{
+            "git.yaml": "name: git\ntransport: http\nurl: https://git.example.org/mcp\nuse_progressive_disclosure: true\nalways_load: [status]\n"
+        },
+    )
+    plan = plan_configure(
+        directory, "acme/flow", scope="user", bindings=BindingEdit(consumer="Code", attach=("mcp=mcp/git",))
+    )
+    apply_plan(directory, plan, confirm_digest=plan.plan_digest)
+    connect = AsyncMock(return_value=[])
+    close = AsyncMock()
+    monkeypatch.setattr(MCPAdapter, "connect", connect)
+    monkeypatch.setattr(MCPAdapter, "disconnect_all", close)
+    preview = preview_test(directory, tmp_path, "acme/flow", "mcp/git")
+    connect.assert_not_awaited()
+    await run_test(directory, tmp_path, "acme/flow", "mcp/git", preview["digest"])
+    server = connect.await_args.args[0]
+    assert not server.use_progressive_disclosure and not server.always_load and not server.load_prompts
+    close.assert_awaited_once()
