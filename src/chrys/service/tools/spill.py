@@ -11,6 +11,7 @@ import re
 import stat
 from collections.abc import Callable, Sequence
 from contextlib import suppress
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -192,6 +193,59 @@ def _spill_and_truncate_text(
         discard_spill(info)
         bounded = truncate_output(body, budget)
     return lead + bounded + footer
+
+
+@dataclass(slots=True)
+class DeferredSpill:
+    """An over-budget result whose full text is saved only once its review commits it."""
+
+    text: str
+    budget: int
+    spill_dir: Path | None
+    prefix: str
+    plain: str
+
+
+_deferred_spills: ContextVar[list[DeferredSpill] | None] = ContextVar("deferred_spills", default=None)
+
+
+def open_deferred_spills() -> tuple[list[DeferredSpill], Token[list[DeferredSpill] | None]]:
+    """Start collecting results whose spill file waits for the review of the call about to run."""
+    holder: list[DeferredSpill] = []
+    return holder, _deferred_spills.set(holder)
+
+
+def close_deferred_spills(token: Token[list[DeferredSpill] | None]) -> None:
+    _deferred_spills.reset(token)
+
+
+async def bound_result_text_deferred(text: str, budget: int, spill_dir: Path | None, prefix: str) -> str:
+    """Like :func:`bound_result_text`, but inside a call whose review is pending writes no file yet.
+
+    The shortened text is returned for the reviewers; :func:`commit_deferred_spills` saves the
+    whole text only if that text is what the review committed.
+    """
+    holder = _deferred_spills.get()
+    if holder is None:
+        return await bound_result_text(text, budget, spill_dir, prefix)
+    plain = truncate_output(text, budget)
+    if plain == text:
+        return text
+    holder.append(DeferredSpill(text, budget, spill_dir, prefix, plain))
+    return plain
+
+
+async def commit_deferred_spills(holder: list[DeferredSpill], committed: str) -> str:
+    """The committed text with its spill notice, when it is the unchanged shortened result; else as it is.
+
+    A rewritten or withheld result saves nothing: the full text never leaves the tool.
+    """
+    pending = list(holder)
+    holder.clear()
+    for item in pending:
+        if committed == item.plain:
+            return await bound_result_text(item.text, item.budget, item.spill_dir, item.prefix)
+    return committed
 
 
 async def bound_result_text(text: str, budget: int, spill_dir: Path | None, prefix: str) -> str:
