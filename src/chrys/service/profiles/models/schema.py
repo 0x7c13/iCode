@@ -62,6 +62,15 @@ class ModelProfile:
     auto_interleaved_thinking: bool = True
 
 
+@dataclass(kw_only=True)
+class BoundModelProfile(ModelProfile):
+    """A managed endpoint, visible to the owning build, never saved as a user profile."""
+
+    binding: str
+    key_env: str
+    authorization: str = ""
+
+
 def is_model_profile_selectable(profile: ModelProfile) -> bool:
     """Return whether a profile is structurally complete enough to select."""
     string_fields = (profile.id, profile.name, profile.provider, profile.api_style, profile.model_id)
