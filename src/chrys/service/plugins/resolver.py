@@ -488,6 +488,18 @@ def resolve_scope_view(
     )
 
 
+def admission_is_current(config_dir: Path, state: PluginState, primary_cwd: str | None, scope_key: str) -> bool:
+    """Recheck the state and directory under lock after verifying files outside the lock."""
+    kind = "workdir" if primary_cwd is not None else "user"
+    with guard.host_storage(), state_lock(config_dir):
+        current = load_state(config_dir)
+        return (
+            current.generation == state.generation
+            and current.revision == state.revision
+            and current.resolve_scope(kind, primary_cwd).scope_key == scope_key
+        )
+
+
 def verify_managed_admission(
     config_dir: Path,
     primary_cwd: str | None,
@@ -536,13 +548,7 @@ def verify_managed_admission(
         # Without a relevant selection there was no package I/O or grant to recheck.
         if not (admission and admission.digest) and all(item.status in ("masked", "inactive") for item in view.plugins):
             return True
-        with guard.host_storage(), state_lock(config_dir):
-            current = load_state(config_dir)
-            return (
-                current.generation == state.generation
-                and current.revision == state.revision
-                and current.resolve_scope(kind, primary_cwd) == scope
-            )
+        return admission_is_current(config_dir, state, primary_cwd, scope.scope_key)
     except StateError, StoreCorruptionError, OSError, ValueError:
         # Native builds can proceed on unavailable storage. Recheck on every turn.
         return native_only
@@ -554,6 +560,7 @@ __all__ = [
     "ManagedShortcutEntry",
     "ManagedSkillEntry",
     "ResolvedPluginView",
+    "admission_is_current",
     "compute_effective_settings",
     "resolve_effective_view",
     "resolve_scope_view",
