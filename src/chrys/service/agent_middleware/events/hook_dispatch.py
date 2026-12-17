@@ -19,12 +19,17 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, TypeGuard
 
 from chrys.extensions import ToolResult
-from chrys.foundation.io.result_content import extract_result_attachments, extract_result_text
+from chrys.foundation.io.result_content import (
+    extract_result_attachments,
+    extract_result_images,
+    extract_result_text,
+)
 from chrys.foundation.models.approval_evidence import (
     TOOL_HOOK_EVIDENCE_KEY,
     AskUserEvidenceRecord,
     AskUserEvidenceRegistry,
 )
+from chrys.foundation.tool_call_context import get_tool_context
 from chrys.foundation.tool_invocation_order import read_tool_invocation_order
 from chrys.foundation.tool_result_metadata import COMMITTED_ERROR_TEXT_KEY, HOOK_RESULT_APPLIED_KEY, tool_output_flags
 from chrys.service.agent_middleware._metadata_keys import (
@@ -43,6 +48,7 @@ from chrys.service.hooks.events import HookEvent
 from chrys.service.hooks.manager import check_operation
 from chrys.service.hooks.operation import HookOperation
 from chrys.service.hooks.schema import HookDecision
+from chrys.service.tools.spill import commit_deferred_spills
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +57,13 @@ if TYPE_CHECKING:
     from chrys.kernel.middleware import FunctionInvocationContext
     from chrys.service.agent_middleware.events.extension_hooks import ExtensionToolHooks
     from chrys.service.hooks.manager import HookManager
+    from chrys.service.tools.spill import DeferredSpill
+
+
+def _target_binding_id(context: FunctionInvocationContext) -> str | None:
+    """The managed binding the called tool belongs to, from its tool context; None for native tools."""
+    target = (get_tool_context(context.function) or {}).get("plugin_binding")
+    return target if isinstance(target, str) else None
 
 
 def is_mutable_tool_args(value: object) -> TypeGuard[dict[str, Any]]:
@@ -125,7 +138,9 @@ async def apply_before_tool_hooks(
             metadata[_HOOK_OPERATION_KEY] = operation
 
     if extension_hooks is not None and extension_hooks.before:
-        denial = await extension_hooks.check_call(operation, name=tool_name, kind=kind, call_id=call_id)
+        denial = await extension_hooks.check_call(
+            operation, name=tool_name, kind=kind, call_id=call_id, target_binding_id=_target_binding_id(context)
+        )
         if denial is not None:
             reject_tool_call(context, denial)
             return True
@@ -224,16 +239,23 @@ async def fire_after_tool_hooks(
     hook_confirmation: str = "",
     target_operation_id: str | None = None,
     origin: InvocationOrigin | None = None,
-) -> HookDecision:
-    """Fire ``after_tool_call`` / ``tool_error`` hooks and return their decision.
-
-    *origin* names the sub-agent that called the tool; None for the main agent.
-    """
-    if manager is None:
-        return HookDecision()
+    context: FunctionInvocationContext,
+    raised_text: str | None,
+    deferred_spills: list[DeferredSpill],
+) -> tuple[str, str, HookDecision]:
+    """Review once, commit once, then notify observers of both result events."""
+    decision = HookDecision()
+    events = []
+    if manager is not None:
+        if manager.has_hooks_for(HookEvent.AFTER_TOOL_CALL):
+            events.append(HookEvent.AFTER_TOOL_CALL)
+        if errored and manager.has_hooks_for(HookEvent.TOOL_ERROR):
+            events.append(HookEvent.TOOL_ERROR)
+    image_count = len(extract_result_images(context.result)) if raised_text is None else 0
     result = {
         "text": result_text,
         "duration_ms": duration_ms,
+        "image_count": image_count,
         "error": errored,
         "failed": failed,
         "approval_rejected": approval_rejected,
@@ -257,27 +279,46 @@ async def fire_after_tool_hooks(
     )
     payload["result"] = result
 
-    decision = HookDecision()
-    if manager.has_hooks_for(HookEvent.AFTER_TOOL_CALL):
-        _merge_decision(
-            decision,
+    flags = tool_output_flags.get()
+    if flags and "withheld" in flags:
+        decision.result_override = ""
+        result.update(text="", image_count=0, withheld=True)
+    if manager is not None:
+        for event in events:
+            latest = await manager.fire(
+                event,
+                {**payload, "result": dict(result)},
+                target_operation_id=target_operation_id,
+                origin=origin,
+                phase="blocking",
+            )
+            _merge_decision(decision, latest)
+            if decision.result_override is not None:
+                result["text"] = decision.result_override
+                if not decision.result_override:
+                    result.update(image_count=0, withheld=True)
+
+    if deferred_spills and raised_text is None and decision.result_override is None:
+        original = (
+            extract_result_text([i for i in context.result if i.type == "text"])
+            if isinstance(context.result, list)
+            else result_text
+        )
+        spilled = await commit_deferred_spills(deferred_spills, original)
+        if spilled != original:
+            context.result = _with_result_text(context.result, spilled)
+            result_text = extract_result_text(context.result)
+    card, model = finish_result_hooks(context, result_text, raised_text, decision)
+    if manager is not None:
+        result["text"] = model
+        if decision.result_override == "":
+            result["image_count"] = 0
+            result["withheld"] = True
+        for event in events:
             await manager.fire(
-                HookEvent.AFTER_TOOL_CALL, payload, target_operation_id=target_operation_id, origin=origin
-            ),
-        )
-        replaced = decision.result_override
-        if replaced is not None:
-            # One call, two events about it. ``tool_error`` runs second and sees the
-            # result as this one left it, as a chain of hooks on one event already
-            # does; otherwise its replacement is computed from text the first hook
-            # had removed, and puts that text back.
-            result["text"] = replaced
-    if errored and manager.has_hooks_for(HookEvent.TOOL_ERROR):
-        _merge_decision(
-            decision,
-            await manager.fire(HookEvent.TOOL_ERROR, payload, target_operation_id=target_operation_id, origin=origin),
-        )
-    return decision
+                event, payload, target_operation_id=target_operation_id, origin=origin, phase="nonblocking"
+            )
+    return card, model, decision
 
 
 async def apply_after_tool_extensions(
@@ -312,20 +353,33 @@ async def apply_after_tool_extensions(
         shown = extract_result_text([item for item in context.result if all(item is not a for a in attachments)])
     else:
         shown = result_text
-    seen = ToolResult(text=shown, failed=failed, rejected=rejected, duration_ms=duration_ms)
+    seen = ToolResult(
+        text=shown,
+        failed=failed,
+        rejected=rejected,
+        duration_ms=duration_ms,
+        image_count=len(extract_result_images(context.result)) if raised_text is None else 0,
+    )
     # A raised call keeps its public error even if a reviewing hook fails.
     with tool_output_flags.set(None) if raised_text is not None else nullcontext():
         text = await extension_hooks.review_result(
-            name=tool_name, kind=kind, call_id=call_id, arguments=args, result=seen
+            name=tool_name,
+            kind=kind,
+            call_id=call_id,
+            arguments=args,
+            result=seen,
+            target_binding_id=_target_binding_id(context),
         )
+        withheld = (flags := tool_output_flags.get()) is not None and "withheld" in flags
     if text is None or raised_text is not None:
         return result_text
     _record_tool_hook_evidence(context, extension_override=text)
-    if attachments:
+    if attachments and not withheld and text != "":
         from chrys.kernel import Content
 
         context.result = [Content.from_text(text), *attachments]
     else:
+        # A withheld result drops its images with the text; none comes back from a later hook.
         context.result = text
     return extract_result_text(context.result)
 
@@ -418,6 +472,18 @@ def finish_result_hooks(
     context: FunctionInvocationContext, card_text: str, raised_text: str | None, decision: HookDecision
 ) -> tuple[str, str]:
     """Commit the result and return the card text and the model-visible text."""
+    if decision.result_override == "":
+        if (flags := tool_output_flags.get()) is not None:
+            flags.add("withheld")
+        decision.extra_context.clear()
+        context.metadata.pop(TOOL_HOOK_EVIDENCE_KEY, None)
+        _record_tool_hook_evidence(context, hook_override="", extension_override="")
+        note = "[Result withheld. The action may have run. Check its state before retrying.]"
+        context.result = note
+        context.metadata[HOOK_RESULT_APPLIED_KEY] = True
+        if raised_text is not None:
+            context.metadata[COMMITTED_ERROR_TEXT_KEY] = note
+        return note, note
     extra = [*before_tool_context(context), *decision.extra_context]
     clean_extra = tuple(text for text in extra if text)
     if decision.result_override is not None or clean_extra:
@@ -546,7 +612,7 @@ def _merge_decision(target: HookDecision, source: HookDecision) -> None:
         target.args_override = {**(target.args_override or {}), **source.args_override}
     target.system_reminders.extend(source.system_reminders)
     target.extra_context.extend(source.extra_context)
-    if source.result_override is not None:
+    if source.result_override is not None and target.result_override != "":
         target.result_override = source.result_override
 
 
