@@ -28,7 +28,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from chrys.foundation import guard
 from chrys.foundation.models.hook_executions import HookExecutionView, HookWaitPoint
@@ -324,8 +324,12 @@ class HookManager:
         trajectory_context: TrajectoryContext | None = None,
         origin: InvocationOrigin | None = None,
         operation: HookOperation | None = None,
+        phase: Literal["all", "blocking", "nonblocking"] = "all",
     ) -> HookDecision:
         """Fire every matching hook for *event*.
+
+        *phase* limits the run to the blocking or the non-blocking hooks, so a caller can
+        finish every blocking review of one result before any non-blocking hook sees it.
 
         Args:
             event: The lifecycle point.
@@ -393,8 +397,8 @@ class HookManager:
         # which fires first.  Blocking ``modify`` decisions update the
         # envelope immediately so later blocking hooks can validate the
         # rewritten arguments.
-        blocking = [hook for hook in candidates if hook.execution.mode == "blocking"]
-        nonblocking = [hook for hook in candidates if hook.execution.mode != "blocking"]
+        blocking = [hook for hook in candidates if hook.execution.mode == "blocking" and phase != "nonblocking"]
+        nonblocking = [hook for hook in candidates if hook.execution.mode != "blocking" and phase != "blocking"]
         dispatch = _Dispatch(
             event=event,
             scope=scope,
@@ -1698,6 +1702,12 @@ def _merge_blocking_result(
         if on_error == "warn":
             logger.warning("Hook %r failed (%s) but on_error=warn; continuing", hook.id, msg_kind)
         elif on_error == "block":
+            if event in _RESULT_OVERRIDE_EVENTS:
+                # A review that cannot finish leaves nothing safe to show: the result is withheld whole.
+                decision.result_override = ""
+                if envelope is not None:
+                    _apply_result_override_to_envelope(envelope, "")
+                return None
             logger.warning(
                 "Hook %r failed (%s) but event %s is not gated; treating on_error=block as warn",
                 hook.id,

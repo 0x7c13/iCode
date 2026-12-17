@@ -346,3 +346,34 @@ def _encode_jpeg(image: Any, *, quality: int) -> bytes:
     out = BytesIO()
     image.save(out, format="JPEG", quality=quality, optimize=True, progressive=True)
     return out.getvalue()
+
+
+MAX_TOOL_OUTPUT_IMAGES = 8
+MAX_TOOL_OUTPUT_IMAGE_BYTES = 8 * 1024 * 1024
+_TOOL_OUTPUT_FORMATS: dict[str, str] = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP"}
+
+
+def validate_tool_output_images(images: Any) -> tuple[LoadedImage, ...]:
+    """Check the images a tool returned as they are; none is resized, converted or reordered.
+
+    Each must be PNG, JPEG or WebP whose bytes match the declared media type and
+    decode within the pixel limit. One bad image or too many rejects them all
+    with :class:`ImageProcessingError`.
+    """
+    if len(images) > MAX_TOOL_OUTPUT_IMAGES:
+        raise ImageProcessingError(f"A tool result carries at most {MAX_TOOL_OUTPUT_IMAGES} images.")
+    loaded: list[LoadedImage] = []
+    for index, image in enumerate(images, start=1):
+        data = image.data
+        declared = image.media_type.split(";", 1)[0].strip().lower()
+        declared = _IMAGE_MEDIA_TYPE_ALIASES.get(declared, declared)
+        label = f"Image {index}"
+        if declared not in _TOOL_OUTPUT_FORMATS:
+            raise ImageProcessingError(f"{label} must be PNG, JPEG or WebP.")
+        if len(data) > MAX_TOOL_OUTPUT_IMAGE_BYTES:
+            raise ImageProcessingError(f"{label} is over the {format_mb(MAX_TOOL_OUTPUT_IMAGE_BYTES)} limit.")
+        if detect_image_media_type("", data) != declared:
+            raise ImageProcessingError(f"{label} does not match its media type.")
+        width, height = inspect_image_dimensions(data, formats=(_TOOL_OUTPUT_FORMATS[declared],))
+        loaded.append(LoadedImage(data=data, media_type=declared, width=width, height=height))
+    return tuple(loaded)

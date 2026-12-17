@@ -58,6 +58,7 @@ from chrys.service.agent_middleware._metadata_keys import (
 from chrys.service.agent_middleware.events.hook_dispatch import (
     apply_after_tool_extensions,
     apply_before_tool_hooks,
+    commit_spilled_result,
     final_tool_args,
     finish_result_hooks,
     fire_after_tool_hooks,
@@ -104,6 +105,7 @@ from chrys.service.mutations.pipeline import (
 )
 from chrys.service.mutations.tool_names import _FILE_TOOLS, _IMPLICIT_WRITE_TOOLS
 from chrys.service.tools.result_metadata import process_effects_completed, tool_result_metadata
+from chrys.service.tools.spill import close_deferred_spills, open_deferred_spills
 from chrys.service.trajectory.preparation import (
     PreparationOutcome,
     PreparationScope,
@@ -662,6 +664,7 @@ class SubAgentEventMiddleware(FunctionMiddleware):
         shell_metadata: dict[str, object] | None = None
         generic_metadata: dict[str, object] = {}
         generic_metadata_token = tool_result_metadata.set(generic_metadata)
+        deferred_spills, deferred_spills_token = open_deferred_spills()
         process_completion = asyncio.Event()
         process_completion_token = process_effects_completed.set(process_completion)
         payload_observation: dict[str, object] = {}
@@ -724,6 +727,7 @@ class SubAgentEventMiddleware(FunctionMiddleware):
 
                 shell_result_metadata.reset(shell_metadata_token)
             tool_result_metadata.reset(generic_metadata_token)
+            close_deferred_spills(deferred_spills_token)
             process_effects_completed.reset(process_completion_token)
             tool_payload_observation.reset(payload_observation_token)
             if sub_agent_token is not None:
@@ -897,8 +901,12 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                         workspace_cwd=self._workspace_cwd,
                         target_operation_id=trajectory.operation_id if trajectory is not None else None,
                         origin=origin,
+                        image_count=len(extract_result_images(context.result)) if raised_text is None else 0,
                     )
                     card_text, model_text = finish_result_hooks(context, result_text, raised_text, hook_decision)
+                    card_text, model_text = await commit_spilled_result(
+                        context, deferred_spills, card_text, model_text, raised_text
+                    )
                     structured_error_kind = metadata.get(TOOL_ERROR_KIND_METADATA_KEY)
                     if not isinstance(context.metadata, dict):
                         context.metadata = {}

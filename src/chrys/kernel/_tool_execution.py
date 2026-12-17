@@ -67,6 +67,7 @@ from chrys.foundation.tool_result_metadata import (
     TOOL_INTERRUPTED_METADATA_KEY,
     TOOL_POST_PROCESSING_INTERRUPTED_METADATA_KEY,
     TOOL_RESULT_METADATA_KEY,
+    merge_tool_result_facts,
     tool_output_flags,
 )
 from chrys.foundation.trajectory.context import current_trajectory
@@ -588,6 +589,17 @@ def _result_additional_properties(
     # invocation context keeps the raw-commit checkpoint and the terminal
     # result naming the same item.
     result[ANALYTICS_ITEM_ID_KEY] = _result_item_id(invocation_context)
+    call_kind = function_call.additional_properties.get(TOOL_CALL_KIND_METADATA_KEY)
+    call_context = _stamped_tool_context(function_call.additional_properties)
+    target = call_context.get("plugin_binding") if call_context else None
+    flags = tool_output_flags.get()
+    merge_tool_result_facts(
+        result,
+        truncated="truncated" in flags if flags is not None else None,
+        withheld="withheld" in flags if flags is not None else None,
+        kind=call_kind if isinstance(call_kind, str) else None,
+        target_binding_id=target if isinstance(target, str) else None,
+    )
     if invocation_context is not None:
         stamp = execution_stamp_from_metadata(invocation_context.metadata)
         if stamp is not None:
@@ -1262,9 +1274,9 @@ async def _execute_function_calls(
     observed: set[int] = set()
 
     async def observe_call(call: Content, commit: ToolResultCommit | None) -> tuple[Content, bool]:
-        if observer is None:
-            return await invoke_with_termination_handling(call, commit)
         with tool_output_flags.set(set()):
+            if observer is None:
+                return await invoke_with_termination_handling(call, commit)
             try:
                 outcome = await invoke_with_termination_handling(call, commit)
             except asyncio.CancelledError:
