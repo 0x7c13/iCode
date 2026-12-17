@@ -1,0 +1,118 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""A session selects its own directory and can only execute what was previewed."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from acp import RequestError
+
+from chrys.app.acp.server import ChrysAcpServer
+from chrys.app.cli import plugin
+from chrys.app.plugin_management import Preview, preview_command
+from chrys.foundation.platform import get_platform
+from chrys.service.plugins.errors import PluginError
+
+
+@pytest.fixture
+def server(tmp_path):
+    manager = MagicMock()
+    manager.get.return_value = SimpleNamespace(cwd=str(tmp_path))
+    return ChrysAcpServer(manager, initial_vision=False)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--help"],
+        ["show", "--help"],
+        ["list", "-C", "."],
+        ["disable", "acme/kit", "--scope-id", "other"],
+        ["install", "kit", "--scope", "user", "--confirm", "digest"],
+    ],
+)
+def test_embedded_parser_rejects_external_selectors_without_writing_to_stdio(tmp_path, argv, capsys):
+    with pytest.raises(PluginError):
+        preview_command(get_platform().config_dir, tmp_path, argv)
+    assert capsys.readouterr() == ("", "")
+
+
+async def test_session_preview_and_cli_share_plan_and_receipt(tmp_path, server, capsys):
+    package = tmp_path / "kit"
+    package.mkdir()
+    (package / "icode.plugin.yaml").write_text(
+        "plugin_api: 1\nid: acme/kit\nversion: 1.0.0\nsettings:\n  size: {type: integer, default: 2}\ncomponents:\n  shortcut/review: {path: review.md}\n",
+        encoding="utf-8",
+    )
+    (package / "review.md").write_text("Review it.\n", encoding="utf-8")
+    request = {"sessionId": "s", "action": "preview", "argv": ["install", "kit", "--scope", "workdir"]}
+    pending = await server.ext_method("chrys/plugins", request)
+    assert pending["purpose"] == "apply"
+    assert pending["preview"]["plan_digest"] == pending["digest"]
+    confirm = {"sessionId": "s", "action": "apply", "handle": pending["handle"], "digest": pending["digest"]}
+    for edit in ({"sessionId": "other"}, {"action": "test"}, {"digest": "other"}):
+        with pytest.raises(RequestError):
+            await server.ext_method("chrys/plugins", confirm | edit)
+
+    receipt = await server.ext_method("chrys/plugins", confirm)
+    cli_args = plugin.build_parser().parse_args(["show", "acme/kit", "-C", str(tmp_path), "--json"])
+    plugin._show_plugins(get_platform().config_dir, cli_args, as_json=True)
+    status = json.loads(capsys.readouterr().out)
+    assert status["manifest"]["settings"]["size"]["default"] == 2
+    assert status["target_scope"] == receipt["receipt"]["target_scope"]
+    read = await server.ext_method("chrys/plugins", request | {"argv": ["show", "--receipt", pending["digest"]]})
+    assert read["result"] == receipt["receipt"]
+
+
+async def test_probe_handle_is_session_bound_cancellable_and_single_use(tmp_path, server, monkeypatch):
+    from chrys.orchestration import plugin_test
+
+    run = AsyncMock(return_value={"tools": ["review"]})
+    monkeypatch.setattr(plugin_test, "run_test", run)
+    monkeypatch.setattr(plugin_test, "preview_test", lambda *_: {"digest": "pinned"})
+    request = {"sessionId": "s", "action": "preview", "argv": ["test", "acme/kit", "mcp/reviewer"]}
+
+    async def prepare():
+        pending = await server.ext_method("chrys/plugins", request)
+        assert pending["purpose"] == "test"
+        return {"sessionId": "s", "action": "test", "handle": pending["handle"], "digest": pending["digest"]}
+
+    confirm = await prepare()
+    await server.ext_method("chrys/plugins", confirm | {"action": "cancel"})
+    with pytest.raises(RequestError):
+        await server.ext_method("chrys/plugins", confirm)
+    confirm = await prepare()
+    server._cancel_pending_waits("s")
+    with pytest.raises(RequestError):
+        await server.ext_method("chrys/plugins", confirm)
+
+    expired = preview_command(get_platform().config_dir, tmp_path, request["argv"])
+    assert isinstance(expired, Preview)
+    with pytest.raises(PluginError, match="expired"):
+        await replace(expired, expires=0).confirm(get_platform().config_dir)
+    confirm = await prepare()
+    run.assert_not_awaited()
+    assert await server.ext_method("chrys/plugins", confirm) == {"tools": ["review"]}
+    with pytest.raises(RequestError):
+        await server.ext_method("chrys/plugins", confirm)
+    run.assert_awaited_once_with(get_platform().config_dir, tmp_path, "acme/kit", "mcp/reviewer", "pinned")
+
+
+def test_cli_dynamic_probe_requires_separate_confirmation(tmp_path, monkeypatch, capsys):
+    from chrys.orchestration import plugin_test
+
+    run = AsyncMock(return_value={"tools": []})
+    monkeypatch.setattr(plugin_test, "run_test", run)
+    monkeypatch.setattr(plugin_test, "preview_test", lambda *_: {"digest": "pinned"})
+    monkeypatch.setattr(plugin.headless, "prepare_runtime", lambda: None)
+    argv = ["test", "acme/kit", "mcp/git", "-C", str(tmp_path), "--json"]
+    assert plugin.main(argv) == 2
+    assert json.loads(capsys.readouterr().out)["test"]["digest"] == "pinned"
+    run.assert_not_awaited()
+    assert plugin.main([*argv, "--confirm", "pinned"]) == 0
+    run.assert_awaited_once_with(get_platform().config_dir, tmp_path, "acme/kit", "mcp/git", "pinned")

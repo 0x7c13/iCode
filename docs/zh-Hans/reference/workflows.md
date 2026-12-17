@@ -612,7 +612,7 @@ icode trajectory export --session <session-id> --format perfetto --out workflow.
 icode workflow list [--json]
 ```
 
-文本模式输出 `ID`、`Source`、`Title` 和 `Path`（未知标题显示为 `-`，标题取自已保存的信任记录）。`--json` 模式输出包含 `workflows` 数组的对象，每项含 `id`、`source`（`builtin`/`global`/`workdir`）、`layout`（`file`/`package`）、`title` 与 `path`。跳过文件的告警写入 stderr。
+文本模式输出 `ID`、`Source`、`Title` 和 `Path`（未知标题显示为 `-`，标题取自已保存的信任记录）。`--json` 模式输出包含 `workflows` 数组的对象，每项含 `id`、`source`（`builtin`/`global`/`workdir`/`plugin`）、`layout`（`file`/`package`）、`title` 与 `path`。跳过文件的告警写入 stderr。
 
 ### `icode workflow validate`
 
@@ -682,7 +682,7 @@ FAIL code-review (package): 1 error
 #### 参数
 
 ```shell
-icode workflow run <workflow-id> [--input TEXT] [-s SESSION] [--trust] [--timeout SECONDS] [--json] [-q]
+icode workflow run <workflow-id> [--input TEXT] [-s SESSION] [--trust] [--confirm-bindings DIGEST] [--timeout SECONDS] [--json] [-q]
 ```
 
 | 参数 | 说明 |
@@ -691,6 +691,7 @@ icode workflow run <workflow-id> [--input TEXT] [-s SESSION] [--trust] [--timeou
 | `--input TEXT` | 传给起点的 `WorkflowValue.text`，默认为空字符串（见[多行输入](#多行输入)） |
 | `-s` / `--session` | 在已有工作流会话中发起新运行（不续跑旧运行）；`<workflow-id>` 须与会话绑定的工作流一致 |
 | `--trust` | 信任当前自定义源码与环境（内置工作流无需传入） |
+| `--confirm-bindings DIGEST` | 确认此次工作流使用的插件绑定。先用 `--trust` 查看组件和摘要。插件仍需启用并获授权 |
 | `--timeout SECONDS` | 运行总超时秒数（有限正数），默认不限；超时后取消运行 |
 | `--json` | 以单行 JSON 输出运行结果 |
 | `-q` / `--quiet` | 隐藏 stderr 进度日志，保留警告、错误、加载期输出、节点外输出和最终结果 |

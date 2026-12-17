@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from chrys.foundation.events.bus import EventBus
     from chrys.foundation.models.workspace import Workspace
     from chrys.service.hooks.manager import HookManager
+    from chrys.service.plugins.runtime import Catalog
     from chrys.service.profiles.models.registry import ModelProfileRegistry
     from chrys.service.profiles.models.schema import ModelProfile
     from chrys.service.session.persistence import SessionPersistence
@@ -184,6 +185,7 @@ class WorkflowSessionOwner:
         model_registry: ModelProfileRegistry | None,
         has_agents: bool,
         hooks: HookFactory,
+        catalog: Catalog | None = None,
         request_id: str = "",
     ) -> None:
         session = self.session
@@ -224,6 +226,14 @@ class WorkflowSessionOwner:
             request_id=request_id,
         )
         self._resources.own(self._close_hooks)
+        if catalog and catalog.hooks:
+            from chrys.service.plugins.errors import PluginError
+            from chrys.service.plugins.managed_hooks import merge_managed_hooks
+
+            try:
+                session.hook_manager = merge_managed_hooks(session.hook_manager, catalog.hooks, workspace.primary_cwd)
+            except PluginError as exc:
+                raise ValueError(str(exc)) from exc
         if has_agents:
             self._prepare_agents(settings, model_registry)
         cwd = self.require_workspace().primary_cwd

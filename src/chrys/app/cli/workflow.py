@@ -111,6 +111,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_startup_session_option(run_parser)
     run_parser.add_argument(
+        "--confirm-bindings",
+        metavar="DIGEST",
+        help="Approve the exact plugin bindings reported by the workflow preview",
+    )
+    run_parser.add_argument(
         "--trust",
         action="store_true",
         help="Confirm the workflow as it is now (its files, topology and environment) instead of requiring "
@@ -406,17 +411,30 @@ async def _run_command(args: argparse.Namespace) -> int:
         timeout = args.timeout or 0.0
         if progress is not None:
             progress.starting(args.workflow_id, checking=args.trust)
-        if args.trust:
+        if args.trust or args.confirm_bindings is not None:
             preview_started = time.monotonic()
             preview_deadline = asyncio.timeout(timeout or None)
             try:
                 async with preview_deadline:
-                    prepared = await host.preview_workflow(target, trust=True)
+                    prepared = await host.preview_workflow(target, trust=args.trust)
             except TimeoutError as exc:
                 if not preview_deadline.expired():
                     raise
                 raise WorkflowRunTimeoutError("Workflow run timed out during preview.") from exc
-            if prepared.preview.source.source_kind != SOURCE_KIND_BUILTIN:
+            preview = prepared.preview
+            digest = preview.binding_digest
+            if args.confirm_bindings is not None and (not digest or args.confirm_bindings != digest):
+                raise ValueError("The workflow plugin binding digest does not match. Review the workflow again.")
+            if (
+                digest
+                and args.confirm_bindings is None
+                and not host.workflow_catalog.ledger().is_confirmed(preview.ledger_entry())
+            ):
+                raise ValueError(
+                    f"Review workflow plugin bindings {json.dumps(preview.plugin_bindings, sort_keys=True)} "
+                    f"and pass --confirm-bindings {digest} to approve."
+                )
+            if digest or preview.source.source_kind != SOURCE_KIND_BUILTIN:
                 host.confirm_workflow(prepared)
             for warning in prepared.preview.warnings:
                 headless.write_warning(warning.message, as_json=args.json, code=warning.code)
