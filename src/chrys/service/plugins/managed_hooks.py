@@ -384,6 +384,7 @@ class ManagedTarget:
     env: tuple[tuple[str, dict[str, Any]], ...]
     cwd: str
     fallback_cwd: str
+    execution_scope: str
 
 
 @dataclass
@@ -459,6 +460,7 @@ def _build(node: dict[str, Any], root: Path, grant_id: str, cwd: str) -> Managed
         env=tuple(node["env"].items()),
         cwd=node.get("cwd", ""),
         fallback_cwd=cwd,
+        execution_scope=node["execution_scope"],
     )
     return ManagedHookConfig(
         id=hook.id,
@@ -551,17 +553,19 @@ def _verify_effective(target: ManagedTarget) -> None:
     config_dir = get_platform().config_dir
     try:
         state = load_state(config_dir)
+        scope = state.resolve_scope("workdir" if target.fallback_cwd else "user", target.fallback_cwd or None)
+        if scope.scope_key != target.execution_scope:
+            raise _Refused("The working directory for this hook has changed.")
         key = (
             str(config_dir),
             state.generation,
             state.revision,
-            target.fallback_cwd,
+            scope.scope_key,
             target.plugin_id,
             target.grant_id,
         )
         if key in _VERIFIED:
             return
-        scope = state.resolve_scope("workdir" if target.fallback_cwd else "user", target.fallback_cwd or None)
         view = resolve_scope_view(config_dir, state, scope.scope_key, only_plugin=target.plugin_id, bindings_only=True)
     except (StateError, StoreCorruptionError, OSError, ValueError) as exc:
         raise _Refused("Plugin authorization could not be verified.") from exc
@@ -572,9 +576,11 @@ def _verify_effective(target: ManagedTarget) -> None:
             and status.status == "active"
             and any(g.grant_id == target.grant_id for g in grants)
         ):
-            if len(_VERIFIED) > 64:
-                _VERIFIED.clear()
-            _VERIFIED.add(key)
+            # Input paths and native profiles can change without a plugin state revision.
+            if not status.bindings.get("inputs") and not status.bindings.get("mounts"):
+                if len(_VERIFIED) > 64:
+                    _VERIFIED.clear()
+                _VERIFIED.add(key)
             return
     raise _Refused("The plugin grant for this hook is no longer active here.")
 

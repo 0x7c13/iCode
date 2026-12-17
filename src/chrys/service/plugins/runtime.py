@@ -190,7 +190,8 @@ def catalog_from_view(view: ResolvedPluginView) -> Catalog:
                 )
             elif comp.kind == "hook":
                 scope = "workdir" if item.auth_scope == view.workdir_scope_key else "user"
-                catalog.hooks.append(({**node["hook"], "scope": scope}, item.payload_dir, grant.grant_id))
+                hook = {**node["hook"], "scope": scope, "execution_scope": view.execution_scope}
+                catalog.hooks.append((hook, item.payload_dir, grant.grant_id))
             elif comp.kind == "mcp":
                 data = dict(node["server"])
                 refs = data.pop("env", {}) if data["transport"] == "stdio" else data.pop("headers", {})

@@ -116,13 +116,14 @@ def test_validate_hook_needs_no_inputs() -> None:
 
 def _compiled(name: str = "format") -> dict[str, Any]:
     manifest, comp = _manifest()
-    return mh.compile_hook(
+    node = mh.compile_hook(
         manifest,
         comp,
         _files(HOOK_YAML.replace(b"id: format", f"id: {name}".encode())) if name != "format" else _files(),
         {},
         {},
     )
+    return {**node, "execution_scope": "scope"}
 
 
 def _native(tmp_path: Path, hook_id: str = "native") -> HookManager:
@@ -183,6 +184,7 @@ def _target(tmp_path: Path) -> mh.ManagedTarget:
         env=(("API_TOKEN", {"env": "FORMAT_TOKEN", "prefix": "Bearer "}),),
         cwd="",
         fallback_cwd="/work",
+        execution_scope="scope",
     )
 
 
@@ -211,6 +213,7 @@ def _effective(
         status = SimpleNamespace(
             plugin_id="acme/tools",
             status="active" if active else "masked",
+            bindings={},
             binding_grants=(grant,) if active else (),
             active_grants=(),
         )
@@ -322,9 +325,11 @@ def test_merge_orders_workdir_native_workdir_user_managed_user_native(tmp_path: 
     assert [h.id for h in merged.file.hooks] == ["wd", workdir["id"], user["id"], "user"]
 
 
-async def test_installed_hook_stops_on_workdir_mask(tmp_path: Path) -> None:
+@pytest.mark.parametrize("change", ["mask", "replace_workdir", "replace_input"])
+async def test_installed_hook_rechecks_authorization_before_each_run(tmp_path: Path, change: str) -> None:
     from chrys.foundation.platform import get_platform
-    from chrys.service.plugins.plan import apply_plan, plan_disable, plan_install
+    from chrys.service.plugins.bindings import BindingEdit
+    from chrys.service.plugins.plan import apply_plan, plan_configure, plan_disable, plan_install
     from chrys.service.plugins.runtime import read_catalog
 
     bundle = tmp_path / "package"
@@ -333,8 +338,13 @@ async def test_installed_hook_stops_on_workdir_mask(tmp_path: Path) -> None:
         """plugin_api: 1
 id: acme/format
 version: 1.0.0
+inputs:
+  rules: {type: path, kind: dir, optional: true}
 components:
   hook/format: {path: format.yaml, entry: format}
+bindings:
+  hook/format:
+    env: {RULES: {input: rules}}
 """,
         encoding="utf-8",
     )
@@ -349,13 +359,31 @@ with open(os.environ["CHRYS_HOOK_RESULT"],"w",encoding="utf-8") as stream:
     directory = get_platform().config_dir
     plan, source = plan_install(directory, str(bundle), scope="user", selected_roots=("hook/format",))
     apply_plan(directory, plan, fetched_source=source, confirm_digest=plan.plan_digest)
-    manager = mh.merge_managed_hooks(None, read_catalog(tmp_path).hooks, str(tmp_path))
+    rules = tmp_path / "rules"
+    if change == "replace_input":
+        rules.mkdir()
+        edit = BindingEdit(inputs={"rules": str(rules)})
+        configure = plan_configure(directory, "acme/format", scope="user", bindings=edit)
+        apply_plan(directory, configure, confirm_digest=configure.plan_digest)
+    work = tmp_path / "work"
+    work.mkdir()
+    manager = mh.merge_managed_hooks(None, read_catalog(work).hooks, str(work))
     assert manager is not None
-    payload = {"tool": {"name": "demo", "args": {}}, "cwd": str(tmp_path)}
+    payload = {"tool": {"name": "demo", "args": {}}, "cwd": str(work)}
     first = await manager.fire(HookEvent.BEFORE_TOOL_CALL, payload)
     assert first.blocked and "format required" in first.block_reason
-    mask = plan_disable(directory, "acme/format", scope="workdir", primary_cwd=tmp_path)
-    apply_plan(directory, mask, confirm_digest=mask.plan_digest)
+    if change == "mask":
+        mask = plan_disable(directory, "acme/format", scope="workdir", primary_cwd=work)
+        apply_plan(directory, mask, confirm_digest=mask.plan_digest)
+        assert not read_catalog(work).hooks
+    elif change == "replace_input":
+        rules.rename(tmp_path / "old-rules")
+        rules.mkdir()
+        assert not read_catalog(work).hooks
+    else:
+        work.rename(tmp_path / "old-work")
+        work.mkdir()
+        # A fresh build can still inherit the user hook, but the old one cannot follow the path.
+        assert read_catalog(work).hooks
     later = await manager.fire(HookEvent.BEFORE_TOOL_CALL, payload)
     assert later.blocked and "format required" not in later.block_reason
-    assert not read_catalog(tmp_path).hooks
