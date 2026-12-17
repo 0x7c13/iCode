@@ -1,12 +1,12 @@
 # 插件与 Bundle
 
-用插件把团队常用的 Skill、快捷指令、Agent、模型、MCP 服务、Python 扩展和脚本 Hook 放在一起，按项目启用或全局共享。例如，团队可以把代码评审规则写成 Skill，再用快捷指令生成评审摘要。
+用插件把团队常用的 Skill、快捷指令、Agent、模型、MCP 服务、Python 扩展、工作流和脚本 Hook 放在一起，按项目启用或全局共享。例如，团队可以把代码评审规则写成 Skill，再用快捷指令生成评审摘要。
 
 插件用 `icode.plugin.yaml` 声明组件。`icode plugin pack` 把清单和包内文件打成一个可分发的 **Bundle**（`.icode-plugin.zip`）。你也可以直接从本地目录、本地 ZIP、HTTPS ZIP 或 Git 仓库安装。
 
 安装前，用 `icode plugin validate` 校验清单，用 `icode plugin inspect` 查看组件和依赖。这两个命令都不会运行包内代码。安装时选择 `user`（全局）或 `workdir`（工作区主目录），用 `--out` 预览变更，确认后用 `apply` 一次性提交。
 
-插件 Agent、模型和工具绑定可在聊天中使用。用 `icode -s` 恢复会话时，即使默认插件 Agent 已停用，仍可使用会话中保存的可用 Agent。工作流请使用原生 Agent、子 Agent 和模型。如果插件登记文件缺失或不可读，已有插件绑定的会话无法重载、恢复，也无法在同一工作目录用 `/new` 或 `/clear` 重新开始。请修复登记状态后重试。纯原生会话可以继续使用。
+聊天和工作流分别按各自的主工作目录解析插件 Agent、模型和工具绑定。用 `icode -s` 恢复会话时，即使默认插件 Agent 已停用，仍可使用会话中保存的可用 Agent。如果插件登记文件缺失或不可读，已有插件绑定的会话无法重载、恢复，也无法在同一工作目录用 `/new` 或 `/clear` 重新开始。请修复登记状态后重试。纯原生会话可以继续使用。
 
 ## 最小清单示例
 
@@ -164,6 +164,36 @@ icode plugin configure acme/check-kit --scope workdir --set strict=true
 在 `components` 下声明 `hook/format: {path: hooks/format.yaml, entry: format}`。在原生 Hook 文件中给 ID 为 `format` 的条目设置 `run: {type: script, path: format.py}`。脚本放在 `hooks/format.py`。同包内同一事件和阶段的 Hook 按清单声明顺序运行，不受 `--select` 参数顺序影响。Hook 默认关闭，使用 `--select hook/format` 显式选择。支持阻塞和非阻塞执行，不支持分离进程或持久投递。
 
 在 `bindings` 下按组件 ID 配置 `interpreter: {input: python}`、`args` 和 `env`。如果可选路径输入未绑定，iCode 会省略对应的参数，保留其余参数的顺序。解释器须声明为 `interpreter` 输入。凭据通过 `env` 绑定 `secret` 引用。未绑定可选解释器时，`.py` 脚本使用 iCode 当前的 Python。对于无法识别的脚本后缀，请绑定解释器或在 `executable_files` 中声明可直接执行的文件。iCode 不自动安装依赖。修改脚本后需更新插件并重新授权。
+
+## 分发工作流
+
+工作流可以把节点里的名称映射到同包的 Agent 和模型。这两个组件只供工作流使用时，可关闭默认启用。
+
+```yaml
+plugin_api: 1
+id: acme/review-kit
+version: 1.0.0
+components:
+  workflow/check: {path: workflows/check.py}
+  agent/reviewer: {path: reviewer.yaml, default_enabled: false}
+  model/local: {path: local.yaml, default_enabled: false}
+bindings:
+  workflow/check:
+    agents: {Reviewer: {ref: agent/reviewer}}
+    models: {Local: {ref: model/local}}
+```
+
+在工作流节点中指定 `profile="Reviewer", model="Local"`。如需自备 Python，声明 `interpreter` 类型的输入并在工作流绑定中用 `interpreter: {input: python}` 指向它。包内工作流不能通过 `[tool.chrys] python` 设置解释器。
+
+安装后运行 `icode workflow list` 查看限定名。用 `icode workflow run acme/review-kit:workflow/check --trust` 核对源码、解释器和工作流定义。改绑解释器后，iCode 会在探测新解释器前要求重新确认。核对列出的插件组件后，在同一命令上加 `--confirm-bindings <摘要>`。原生工作流使用插件时也需要确认绑定。在 TUI 的「信息」页可以查看所选运行当时的工作目录和插件组件。绑定发生变化后，请重新预览并新建会话。
+
+给工作流中的原生 Code 节点挂载 MCP 时用 `--consumer workflow:Code`。单独的 `--consumer Code` 只影响聊天。
+
+## 管理与验证
+
+在 TUI 中输入 `/plugins` 查看插件，输入 `/plugins show acme/review-kit` 查看设置与绑定。用 `/plugins plan ./review-kit --scope workdir` 预览安装计划。要安装时，用 `/plugins install ./review-kit --scope workdir` 核对并确认。预览会标出允许调用当前模型的扩展。
+
+用 `icode plugin test acme/review-kit workflow/check` 或 `/plugins test acme/review-kit workflow/check` 单独确认一次验证。加载工作流会执行模块顶层代码，不会运行节点或保存信任记录。将组件换成已挂载的 `mcp/git` 可连接该服务并列出工具。脚本可先加 `--json` 查看预览，再传入 `--confirm <摘要>`。
 
 ## 包根目录与大小限制
 
