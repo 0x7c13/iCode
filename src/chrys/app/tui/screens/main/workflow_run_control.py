@@ -18,9 +18,11 @@ from chrys.foundation.events import types as events
 from chrys.foundation.events.workflow import WorkflowRunEvent
 from chrys.foundation.models.ask_user import validate_ask_user_answers
 from chrys.foundation.models.workflow_session import (
+    WorkflowModelSelection,
     WorkflowSessionSelection,
 )
 from chrys.orchestration.workflows.preview import PreparedWorkflow
+from chrys.service.profiles.models.resolver import is_managed_model_id
 from chrys.service.workflows.outcomes import run_status
 
 if TYPE_CHECKING:
@@ -131,17 +133,28 @@ class WorkflowRunControl:
             and not self.host.browser.preview_flow.active
         )
 
+    def _model_choices(self) -> tuple[WorkflowModelSelection, ...]:
+        from chrys.service.profiles.models.schema import is_model_profile_selectable
+
+        registry = self.host.services.model_registry
+        loaded = self.host.browser.loaded
+        # Chat may be in a different workspace. Only the current draft supplies managed roots.
+        if self.host.session_id and self.host.model and is_managed_model_id(self.host.model.profile_id):
+            return ()
+        native = registry.list_profiles(include_managed=False) if registry else ()
+        choices = tuple(
+            WorkflowModelSelection(p.id, p.name, p.model_id) for p in native if is_model_profile_selectable(p)
+        )
+        return choices + (loaded.managed_models if loaded and not self.host.session_id else ())
+
     async def choose_model(self, profile_id: str) -> bool:
         if not self.can_change_model():
             return False
-        from chrys.service.workflows.model_selection import resolve_workflow_model
-
-        try:
-            model = resolve_workflow_model(self.host.services.model_registry, profile_id)
-        except ValueError as exc:
-            self.host.show_error(str(exc))
-            return False
+        model = next((choice for choice in self._model_choices() if choice.profile_id == profile_id), None)
         if model is None:
+            self.host.show_error(
+                f"Workflow model profile {profile_id!r} is unavailable. Select another model before starting."
+            )
             return False
         if model == self.host.model:
             return True
@@ -202,6 +215,7 @@ class WorkflowRunControl:
             working_directory=working_directory,
             reference_directories=tuple(row.path for row in self.host.workspace.run_directories),
             has_kernel_agents=has_kernel_agents,
+            models=self._model_choices(),
             can_change_directory=(
                 self.host.session_view.selection is None
                 and self.host.panel.preview is not None
@@ -278,7 +292,6 @@ class WorkflowRunControl:
                     max_entries=self.host.services.workspace_mru_max_entries,
                 ),
                 model=self.host.model,
-                model_registry=self.host.services.model_registry,
                 locale_controller=self.host.locale_controller,
             ),
             collected,
@@ -303,9 +316,16 @@ class WorkflowRunControl:
             self.host.refresh()
             return False
         loaded = self.host.browser.loaded
-        if loaded is None or panel.definition.workflow_id != loaded.preview.source.workflow_id:
+        if (
+            loaded is None
+            or panel.definition.workflow_id != loaded.preview.source.workflow_id
+            or (not self.host.session_id and loaded.needs_binding_review(self.host.model))
+        ):
             if panel.definition.workflow_id:
                 self.host.browser.load_preview(panel.definition.workflow_id, input_text=draft)
+            return False
+        if loaded.model_error:
+            self.host.show_error(loaded.model_error)
             return False
         target = self.host.session_view.selection or self.host.new_target(loaded.preview.source.workflow_id)
         prepared = PreparedWorkflow(target, loaded.preview)

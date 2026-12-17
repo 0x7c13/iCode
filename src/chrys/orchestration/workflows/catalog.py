@@ -90,6 +90,12 @@ class WorkflowCatalog:
     def discover(self) -> Discovery:
         return discover_workflows(config_dir=self.config_dir, workdir=self.workdir)
 
+    def has_plugins(self) -> bool:
+        from chrys.service.plugins.state import state_file_path
+
+        with guard.host_storage():
+            return state_file_path(self.config_dir).exists()
+
     def ledger(self) -> ConfirmationLedger:
         return ConfirmationLedger(ledger_path(self.config_dir))
 
@@ -102,7 +108,9 @@ class WorkflowCatalog:
         observed = self._previews.get(source.canonical_path)
         if observed is not None and observed.preview.source.source_digest == source.source_digest:
             return observed.preview.title
-        entry = (ledger if ledger is not None else self.ledger()).recorded(source.canonical_path, source.source_kind)
+        entry = (ledger if ledger is not None else self.ledger()).recorded(
+            source.canonical_path, source.source_kind, str(self.workdir.resolve())
+        )
         return entry.title if entry is not None else None
 
     async def preview(
@@ -158,7 +166,7 @@ class WorkflowCatalog:
 
             if not approved:
                 ledger = await asyncio.to_thread(self.ledger)
-                recorded = ledger.recorded(source.canonical_path, source.source_kind)
+                recorded = ledger.recorded(source.canonical_path, source.source_kind, str(self.workdir.resolve()))
                 if recorded is None or recorded.entry_digest != source.source_digest:
                     await authorize_source()
 
@@ -222,6 +230,8 @@ class WorkflowCatalog:
         confirmed digest, so a change this misses can't run unconfirmed.
         """
         source = preview.source
+        if source.plugin:
+            return self.discover().find(source.workflow_id) == source
         try:
             with guard.current().workspace_reads((str(self.workdir),)):
                 if read_entry_bytes(Path(source.canonical_path), source.source_kind) != source.source:
@@ -233,7 +243,7 @@ class WorkflowCatalog:
             return False
         shadowing = _path_states(self._shadowing_paths(source))
         observed = self._previews.get(source.canonical_path)
-        if observed is None or observed.preview is not preview:
+        if observed is None or observed.preview.source != source:
             return all(state is None for state in shadowing)
         return shadowing == observed.shadowing
 
@@ -301,6 +311,8 @@ class WorkflowCatalog:
 
     def _shadowing_paths(self, source: WorkflowSource) -> tuple[Path, ...]:
         """Every place above *source* in ``PRECEDENCE`` where the same id could appear (a folder and its entry)."""
+        if source.plugin:
+            return ()
         roots = {
             SOURCE_KIND_GLOBAL: global_workflows_dir(self.config_dir),
             SOURCE_KIND_WORKDIR: workdir_workflows_dir(self.workdir),
