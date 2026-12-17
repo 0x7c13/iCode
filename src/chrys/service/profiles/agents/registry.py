@@ -201,6 +201,7 @@ class AgentProfileRegistry:
 
     def __init__(self) -> None:
         self._profiles: dict[str, AgentProfile] = {}
+        self.managed: dict[str, AgentProfile] = {}
         self._builtin_profiles: dict[str, AgentProfile] = {}
         self._user_dir: Path | None = None
         self.sources: dict[Path, str] = {}
@@ -225,6 +226,7 @@ class AgentProfileRegistry:
     def reload_base(self) -> AgentProfileRegistry:
         """The builtins and host-injected profiles that survive a complete directory scan."""
         view = AgentProfileRegistry()
+        view.managed = self.managed.copy()
         view._user_dir = self._user_dir
         view.prompt_backups = self.prompt_backups.copy()
         view._builtin_profiles = self._builtin_profiles.copy()
@@ -345,7 +347,7 @@ class AgentProfileRegistry:
 
     def get(self, name: str) -> AgentProfile | None:
         """Get a registered agent profile by name."""
-        return self._profiles.get(name)
+        return self.managed.get(name) or self._profiles.get(name)
 
     def get_by_id(self, profile_id: str, *, disambiguating_name: str = "") -> AgentProfile | None:
         """Get a profile by stable id, using an exact name only to break an id tie.
@@ -353,7 +355,7 @@ class AgentProfileRegistry:
         A missing id never falls back to the name: that would let a deleted
         profile silently adopt a different agent whose name was later reused.
         """
-        matches = _profile_id_matches(self._profiles.values(), profile_id)
+        matches = _profile_id_matches(self.list_profiles(include_sub_agent_only=True), profile_id)
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1 and disambiguating_name:
@@ -376,20 +378,25 @@ class AgentProfileRegistry:
         name, then case-insensitive display name. Ambiguous display/name matches
         return ``None`` so callers can ask the user to disambiguate with an id.
         """
-        return resolve_profile_selector(self._profiles.values(), selector)
+        return resolve_profile_selector(self.list_profiles(include_sub_agent_only=True), selector)
 
     def list_names(self) -> list[str]:
         """List names of all registered agent profiles."""
-        return list(self._profiles.keys())
+        return [*self._profiles, *self.managed]
 
-    def list_profiles(self, *, include_sub_agent_only: bool = False) -> list[AgentProfile]:
+    def list_profiles(
+        self, *, include_sub_agent_only: bool = False, include_managed: bool = True
+    ) -> list[AgentProfile]:
         """List registered agent profiles.
 
         Args:
+            include_managed: Set to False for native profile editors.
             include_sub_agent_only: If False (default), excludes profiles marked
                 ``sub_agent_only=True``.  Pass True to include all profiles.
         """
         profiles = list(self._profiles.values())
+        if include_managed:
+            profiles.extend(self.managed.values())
         if not include_sub_agent_only:
             profiles = [p for p in profiles if not p.sub_agent_only]
         return profiles
@@ -939,6 +946,8 @@ def resolve_launch_profile(registry: AgentProfileRegistry, preferred_name: str) 
     if profile is not None:
         return profile
 
+    if ":agent/" in requested:
+        return None
     if requested != DEFAULT_AGENT_PROFILE:
         fallback = by_name.get(DEFAULT_AGENT_PROFILE)
         if fallback is not None:
@@ -949,6 +958,8 @@ def resolve_launch_profile(registry: AgentProfileRegistry, preferred_name: str) 
             )
             return fallback
 
+    # A managed root is available only by explicit selection.
+    profiles = [p for p in profiles if ":agent/" not in p.name]
     if profiles:
         logger.warning(
             "Default agent profile %r is not usable as a launch profile, falling back to %r.",

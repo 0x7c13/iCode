@@ -1138,6 +1138,8 @@ class AgentLoader:
         if successor is not None:
             successor.handoff.previous = self._extension_handoff
             self._extension_handoff = successor.handoff
+        if completed.loaded.plugin_catalog is not None:
+            completed.loaded.plugin_catalog.publish(self._agent_registry, self._model_registry)
         self._current.loaded = completed.loaded
         self._current.manifest = completed.manifest
         self._history.bind(completed.loaded.bindings.backend.history_state)

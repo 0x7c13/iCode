@@ -1,6 +1,6 @@
 # 插件与 Bundle
 
-用插件把团队常用的 Skill 和快捷指令放在一起，按项目启用或全局共享。例如，团队可以把代码评审规则写成 Skill，再用快捷指令生成评审摘要。
+用插件把团队常用的 Skill、快捷指令、Agent、模型和 MCP 服务放在一起，按项目启用或全局共享。例如，团队可以把代码评审规则写成 Skill，再用快捷指令生成评审摘要。
 
 插件用 `icode.plugin.yaml` 声明组件。`icode plugin pack` 把清单和包内文件打成一个可分发的 **Bundle**（`.icode-plugin.zip`）。你也可以直接从本地目录、本地 ZIP、HTTPS ZIP 或 Git 仓库安装。
 
@@ -59,6 +59,47 @@ description: 评审代码变更，查找影响用户的行为变化。
 - 在 TUI 中使用受管的纯文本快捷指令。模板不能切换 Agent 或模型，也不能执行 Shell 命令。
 - 纯文本组件须能独立使用。依赖设置、输入或其他组件的声明无法作为纯文本组件启用。
 
+## 给 Code 挂载项目 MCP 服务
+
+在 `review-kit/icode.plugin.yaml` 中写入以下清单。
+
+```yaml
+plugin_api: 1
+id: acme/review-kit
+version: 1.0.0
+inputs:
+  token: {type: secret, env: REVIEW_GIT_TOKEN}
+components:
+  mcp/git: {path: git.yaml}
+  agent/reviewer: {path: reviewer.yaml, default_enabled: false}
+bindings:
+  mcp/git:
+    headers:
+      Authorization: {input: token, prefix: "Bearer "}
+  agent/reviewer:
+    mcp: [{ref: mcp/git}]
+```
+
+在同一目录创建 `git.yaml`，内容为 `{name: git, transport: http, url: "https://git.example.org/mcp"}`。再创建 `reviewer.yaml`，内容为 `{name: Reviewer, instructions: "Review the changes using Git."}`。把示例 URL 换成实际服务地址，在环境中设置 `REVIEW_GIT_TOKEN`。确认前核对接收服务、请求头和变量名。
+
+```bash
+icode plugin install ./review-kit --scope workdir --inactive
+icode plugin configure acme/review-kit --scope workdir --consumer Code --attach mcp=mcp/git
+icode plugin show acme/review-kit --scope workdir --json
+```
+
+这样只有主聊天 Code 使用 Git。要挂给子 Agent，请使用 `consumers` 中的完整路径。同一服务也能供包内 Agent 使用，两者的连接和授权相互独立。要启用评审 Agent，请执行以下命令。
+
+```bash
+icode plugin enable acme/review-kit --scope workdir --select agent/reviewer
+icode run --agent acme/review-kit:agent/reviewer "Review the current changes"
+```
+
+- 在 `bindings.mounts` 查看挂载 ID。用 `configure --detach ID` 删除本层挂载，在工作目录中用 `--hide-binding ID` 或 `--unhide-binding ID` 屏蔽或恢复继承的挂载。清单声明的依赖会保留。执行过 `disable` 后，用 `enable` 恢复保存的选择。已有会话需要重新加载才能使用新配置。
+- 用 `configure --bind-input 'token={"env":"MY_GIT_TOKEN"}'` 更换引用。`--unset-input token` 恢复继承，`--clear-input token` 屏蔽继承值和默认值。启用组件前须补齐必需输入。不要把密钥写入设置、参数或包内文件。
+- stdio 服务的 `command` 绑定 `interpreter` 输入，参数可引用 `path` 输入，`cwd`、`read_paths` 和 `write_paths` 绑定 `kind: dir` 的目录输入。工作目录层允许相对主目录的路径，全局层需使用绝对路径。用 `env` 注入凭据。
+- Agent 可声明 `sub_agents: [{ref: agent/helper}]` 和 `model: {ref: model/review}`。远程模型需要显式 HTTPS 地址（本机回环地址允许 HTTP），并在模型组件上绑定 `api_key: {input: token}`。不同服务请分别声明密钥。要复用本机模型，声明 `type: host_ref, kind: model` 的输入，绑定到 `model_refs` 中的对象，Agent 用 `model: {input: review_model}` 引用。单独启用的模型可用 `--model acme/review-kit:model/review` 选择。
+
 ## 包根目录与大小限制
 
 四类来源都可用 `--subdir plugins/review` 选择包含 `icode.plugin.yaml` 的包根目录。最多 2,000 个文件，每条文件路径从包根起最多 16 段（含文件名），每段最多 255 个 UTF-8 字节。单文件不超过 16 MiB，合计不超过 64 MiB。ZIP 整包上限为 80 MiB，包含未选中的目录。Git 拉取和临时文件清单可能占用超过包大小的磁盘空间。
@@ -112,12 +153,13 @@ icode plugin configure acme/review-text --scope workdir --set max_findings=20 --
 
 ## 在会话中使用插件
 
-当模型请求首次携带受管 Skill 目录，或受管快捷指令开启新一轮时，iCode 会调整本会话的审批方式。仅在准备 Skill 目录时取消请求不会触发变化。快捷指令展开后的正文可能在重试时复用，因此从开轮起就计入。
+首次向模型发送受管 Skill 目录，或在绑定了受管 Agent、模型或 MCP 服务的会话中首次发送模型请求时，iCode 会调整本会话的审批方式。受管快捷指令在开轮时就会触发这一变化。仅在准备 Skill 目录时取消请求不会触发变化。
 
 此后，内置 Shell、文件写入和编辑工具不再使用或新增记住的审批，也不按文件操作基线自动放行。iCode 不会从这类会话学习更宽松的规则。明确拒绝和撤销仍然有效。
 
-- 生效的 Skill 集合有变化时，开新轮或重试前先重新加载 Agent。受管快捷指令单独开新轮，运行中提交或点「继续」时保留原草稿。展开后的正文即使以 `/` 开头，也按消息发送。参数或编辑内容中的命令占位符按原文发送，不会执行。撤销清空操作会恢复原插件来源。
-- 运行中追加消息时，iCode 会复核当前 Skill 集合和开轮快捷指令的授权。如果已发生变化，草稿会保留，当前任务继续执行。
+- 生效的 Skill、Agent、模型、MCP 挂载或绑定的凭据变化后，开新轮或重试前先重新加载 Agent。
+- 受管快捷指令单独开新轮，运行中提交或点「继续」时保留原草稿。展开后的正文即使以 `/` 开头，也按消息发送。参数或编辑内容中的命令占位符按原文发送，不会执行。撤销清空操作会恢复原插件来源。
+- 运行中追加消息时，iCode 会复核当前插件绑定、Skill 集合和开轮快捷指令的授权。如果已发生变化，草稿会保留，当前任务继续执行。
 - 重试通过授权检查后才能追加消息。检查期间停止提交，或有其他重试先启动时，原请求不会再开启一轮。
 - 排队重试的附注及其 Hook 和 Skill 提醒只在该次重试获准后生效。若授权失效或工作目录消失，附注不会进入输入历史。仅当输入框为空且未锁定时，iCode 才会把附注放回去。
 - 输入历史保存受管快捷指令的限定调用。图片引用必须同时出现在调用参数和发送稿中。删除引用后不再附图，模板中额外的路径不会自动加载。

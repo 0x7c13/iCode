@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from chrys.service.mutations.coordination import MutationCoordinator
     from chrys.service.mutations.tracker import MutationTracker
     from chrys.service.mutations.workspace_changes import WorkspaceRetarget
+    from chrys.service.plugins.runtime import Admission, Catalog
     from chrys.service.profiles.models.schema import ModelProfile
     from chrys.service.skills.provider import ChrysSkillsProvider
     from chrys.service.todos.tracker import TodoTracker
@@ -57,6 +58,8 @@ class LoadedAgent:
     sub_agent_tools: SubAgentTools | None
     skills_provider: ChrysSkillsProvider | None
     mcp_adapter: MCPAdapter | None
+    plugin_catalog: Catalog | None = None
+    plugin_admission: Admission | None = None
 
     async def aclose(self) -> None:
         """Close the owner of all resources in this build."""
