@@ -303,7 +303,11 @@ class WorkflowRunControl:
             self.host.refresh()
             return False
         loaded = self.host.browser.loaded
-        if loaded is None or panel.definition.workflow_id != loaded.preview.source.workflow_id:
+        if (
+            loaded is None
+            or panel.definition.workflow_id != loaded.preview.source.workflow_id
+            or (not self.host.session_id and loaded.needs_binding_review(self.host.model))
+        ):
             if panel.definition.workflow_id:
                 self.host.browser.load_preview(panel.definition.workflow_id, input_text=draft)
             return False

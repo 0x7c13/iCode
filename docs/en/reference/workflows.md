@@ -612,7 +612,7 @@ List available workflows using [file discovery](#file-discovery) rules without e
 icode workflow list [--json]
 ```
 
-Text mode displays `ID`, `Source`, `Title`, and `Path` (`-` for unknown titles; custom titles come from saved trust records). `--json` outputs an object with a `workflows` array containing `id`, `source` (`builtin`/`global`/`workdir`), `layout` (`file`/`package`), `title`, and `path`. Warnings for skipped files go to stderr.
+Text mode displays `ID`, `Source`, `Title`, and `Path` (`-` for unknown titles; custom titles come from saved trust records). `--json` outputs an object with a `workflows` array containing `id`, `source` (`builtin`/`global`/`workdir`/`plugin`), `layout` (`file`/`package`), `title`, and `path`. Warnings for skipped files go to stderr.
 
 ### `icode workflow validate`
 
@@ -682,7 +682,7 @@ Run a workflow and print its outputs.
 #### Arguments
 
 ```shell
-icode workflow run <workflow-id> [--input TEXT] [-s SESSION] [--trust] [--timeout SECONDS] [--json] [-q]
+icode workflow run <workflow-id> [--input TEXT] [-s SESSION] [--trust] [--confirm-bindings DIGEST] [--timeout SECONDS] [--json] [-q]
 ```
 
 | Argument | Description |
@@ -691,6 +691,7 @@ icode workflow run <workflow-id> [--input TEXT] [-s SESSION] [--trust] [--timeou
 | `--input TEXT` | Input `WorkflowValue.text` for the start node, default `""` (see [Multi-line input](#multi-line-input)) |
 | `-s` / `--session` | Start a new run in an existing workflow session (does not resume prior runs); `<workflow-id>` must match the session's workflow |
 | `--trust` | Confirm trust for custom source and environment (not needed for built-ins) |
+| `--confirm-bindings DIGEST` | Confirm the plugin bindings shown by `--trust`. Plugins must also be enabled and authorized |
 | `--timeout SECONDS` | Overall run timeout in seconds (finite positive number); unlimited by default |
 | `--json` | Emit single-line JSON output |
 | `-q` / `--quiet` | Suppress progress logs on stderr while keeping warnings, errors, load output, output outside nodes, and final output |

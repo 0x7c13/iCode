@@ -6412,6 +6412,12 @@ msgstr "配置模型提供商和设置"
 msgid "tui.commands.description.new"
 msgstr "开始新会话"
 
+#. English: Inspect plugins, preview changes and run confirmed tests
+#. chrys-meta={"fingerprint":"c00b9068e1c153156b635b28f26e604aee68def6e19df7a2fcf20b7bc1719947","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/commands.py
+msgid "tui.commands.description.plugins"
+msgstr "查看插件、预览变更并执行已确认的验证"
+
 #. English: Set or clear a custom session title
 #. chrys-meta={"fingerprint":"ce608ff632e8e9ccf20d24eb8c1f229e44e14e668a53fd4fa8f5e3619e937c61","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/commands.py
@@ -9280,6 +9286,16 @@ msgstr "此命令不接受其他选项。"
 msgid "tui.man.options.supports_subcommands"
 msgstr "此命令支持子命令。"
 
+#. English: Use /plugins to list plugins or /plugins show <id> for settings and
+#. bindings. Use /plugins install <source> --scope workdir for this folder or
+#. --scope user for all folders. Changes require confirmation. /plugins test
+#. <id> <component> asks separately before connecting to MCP or loading a
+#. workflow.
+#. chrys-meta={"fingerprint":"7fdbc6a555507858c13fb710b1dd07ca2acb88f772b7b50bc40a7c8ca7c2739f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/commands.py
+msgid "tui.man.plugins.body"
+msgstr "用 /plugins 列出插件，用 /plugins show <id> 查看设置和绑定。用 /plugins install <source> --scope workdir 为当前目录安装，或用 --scope user 全局安装。变更需确认。/plugins test <id> <component> 会在连接 MCP 或加载工作流前单独请求确认。"
+
 #. English: Read settings, agent profiles, model profiles, hooks, themes and
 #. prompt shortcuts from disk, reconnect MCP servers, then rebuild the current
 #. agent with its memory and skills. Run this command when the current turn or
@@ -11330,6 +11346,24 @@ msgstr "第 {page} 页，共 {pages} 页"
 #: src/chrys/app/tui/widgets/page_navigator.py
 msgid "tui.page_navigator.previous"
 msgstr "上一页"
+
+#. English: Apply plugin changes?
+#. chrys-meta={"fingerprint":"d3a6e52081c400ae32fba505cab52ac7f3ca113c56e08da8f1a127b09cf512b9","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/screen.py
+msgid "tui.plugins.apply"
+msgstr "应用插件变更？"
+
+#. English: Run this plugin test once?
+#. chrys-meta={"fingerprint":"a87d20f8c3e48eb5a14b72cf4071dd64861585b148062e8252be16eaf8bd53e2","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/screen.py
+msgid "tui.plugins.test"
+msgstr "执行一次插件验证？"
+
+#. English: Plugins
+#. chrys-meta={"fingerprint":"aa084dee0e997c4fdd32b398d9102b41f752c61b573484f93b61c740175b48a0","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/screen.py
+msgid "tui.plugins.title"
+msgstr "插件"
 
 #. English: Add and Save
 #. chrys-meta={"fingerprint":"0e3c287cdfdcc38b1350911647fbf3c00f713b8864bb944c687ab90fcb78ecaa","multiline":false,"placeholders":[]}
@@ -18413,6 +18447,12 @@ msgstr "输出"
 msgid "tui.workflow.pick_hint"
 msgstr "请先选择工作流。"
 
+#. English: Plugin bindings
+#. chrys-meta={"fingerprint":"bbf76bc39d1aca4e3a50f55a984f510144806527634451dc4d4f2cadf123afa6","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/text.py
+msgid "tui.workflow.plugin_bindings"
+msgstr "插件绑定"
+
 #. English: Workflow preview timed out.
 #. chrys-meta={"fingerprint":"60c2a1ebdd9d519bd357eeae7053ee9937c8b1ad59471a17d1a751dc559257cf","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/text.py
@@ -18510,6 +18550,12 @@ msgstr "内置"
 #: src/chrys/app/tui/widgets/workflow/text.py
 msgid "tui.workflow.source.global"
 msgstr "全局"
+
+#. English: plugin
+#. chrys-meta={"fingerprint":"64446e3ca459154470f4b7c6917c9d94fa1e59466902cc7e141001010012c1d7","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/text.py
+msgid "tui.workflow.source.plugin"
+msgstr "插件"
 
 #. English: working directory
 #. chrys-meta={"fingerprint":"52de2ca9eb66810e1c971cca14b316524a472c3f8152deb88b2ab26f3d8141db","multiline":false,"placeholders":[]}
