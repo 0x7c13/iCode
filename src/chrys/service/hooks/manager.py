@@ -615,14 +615,7 @@ class HookManager:
                 if dispatch.operation is not None and dispatch.operation.invalidate("hooks_closed", closing_hooks=True):
                     decision.invalidated = True
                 return _BlockingStep(run_id=run.run_id)
-            result = await self._run_blocking(
-                hook,
-                envelope,
-                # Interrupt observers run on a task nobody waits on.
-                waited_at="none" if dispatch.scope == "detached" else "call",
-                run=run,
-                operation=dispatch.operation,
-            )
+            result = await self._run_blocking(hook, envelope, run, dispatch)
         except asyncio.CancelledError:
             if trace is not None:
                 trace.finished_soon(outcome=HookOutcome.CANCELLED)
@@ -632,7 +625,7 @@ class HookManager:
             logger.exception("Blocking hook %r failed before producing a result", hook.id)
             result = HookResult(hook_id=hook.id, exit_code=None, stderr=str(exc))
         if result is None:
-            # The operation was withdrawn while the run queued: its script never started.
+            # The operation or its session ended before the script started.
             if trace is not None:
                 trace.finished_soon(outcome=HookOutcome.ABANDONED)
             await self._report(self._finish_run(run, outcome=HookOutcome.CANCELLED))
@@ -1150,16 +1143,12 @@ class HookManager:
         self,
         hook: HookConfig,
         payload: dict[str, Any],
-        *,
-        waited_at: HookWaitPoint,
         run: _Run,
-        operation: HookOperation | None = None,
+        dispatch: _Dispatch,
     ) -> HookResult | None:
         """Queue *run*, take a slot and run it; the caller ends the run, however this ends.
 
-        None when *operation* was withdrawn by the time the script would start
-        (while the run queued for its slot or reported taking it): no script
-        runs for an operation that will not go on.
+        Return None if the session or operation ends while waiting for a slot or authorization.
 
         Every end is reported, a cancelled run's too: the report runs on the
         run's own task and reads the set when it is stored, so the last stored
@@ -1168,6 +1157,16 @@ class HookManager:
         reported: publishing again would overwrite the snapshot of the manager
         that replaced this one.
         """
+
+        def withdrawn() -> bool:
+            # Interrupt observers have no operation, but still belong to the original session.
+            return (
+                self._closed
+                or self._session_drain_generation != dispatch.session_drain_generation
+                or (dispatch.operation is not None and not dispatch.operation.pending)
+            )
+
+        waited_at: HookWaitPoint = "none" if dispatch.scope == "detached" else "call"
         # Queued before the slot is taken: probing the semaphore first would
         # race other runs taking or releasing it.
         await self._report(self._queue_run(hook, run, waited_at=waited_at))
@@ -1176,11 +1175,10 @@ class HookManager:
             # quick store (the TUI defers its render), or it delays every
             # run queued behind this one.
             await self._report(self._take_slot(run))
-            if operation is not None and not operation.pending:
+            if withdrawn():
                 return None
             prepared = await self._prepare_hook(hook, payload)
-            # The session may have ended while a managed hook verified its grant.
-            if operation is not None and not operation.pending:
+            if withdrawn():
                 return None
             if isinstance(prepared, HookResult):
                 return prepared

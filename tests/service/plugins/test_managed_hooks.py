@@ -20,6 +20,7 @@ from chrys.service.hooks.operation import HookOperation
 from chrys.service.hooks.runner import HookResult, HookRunner
 from chrys.service.hooks.schema import HooksFile
 from chrys.service.plugins import managed_hooks as mh
+from chrys.service.plugins import resolver
 from chrys.service.plugins.errors import ManifestError
 from chrys.service.plugins.manifest import ComponentSpec, InputSpec, PluginManifest, ResourceSpec
 
@@ -205,6 +206,7 @@ def _effective(
         resolve_scope=lambda kind, cwd: SimpleNamespace(scope_key="scope"),
     )
     monkeypatch.setattr(mh, "load_state", lambda _dir: state)
+    monkeypatch.setattr(resolver, "load_state", lambda _dir: state)
     mh._VERIFIED.clear()
     grant = SimpleNamespace(grant_id="g1")
 
@@ -286,27 +288,35 @@ async def test_manager_reports_refusal_instead_of_spawning(tmp_path: Path, monke
     assert "grant" in result.stderr
 
 
+@pytest.mark.parametrize("event", [HookEvent.BEFORE_TOOL_CALL, HookEvent.USER_INTERRUPT])
 async def test_withdrawal_during_hook_authorization_prevents_launch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event: HookEvent
 ) -> None:
     _target(tmp_path)
     _effective(monkeypatch, tmp_path, active=True)
-    manager = mh.merge_managed_hooks(None, [(_compiled(), tmp_path, "g1")], str(tmp_path))
+    node = _compiled()
+    node["entry"]["event"] = event.value
+    manager = mh.merge_managed_hooks(None, [(node, tmp_path, "g1")], str(tmp_path))
     assert manager is not None
-    operation = HookOperation(subject="tool", session_id="s", tool_name="demo")
+    operation = (
+        HookOperation(subject="tool", session_id="s", tool_name="demo") if event == HookEvent.BEFORE_TOOL_CALL else None
+    )
     prepare = manager._prepare_hook
 
     async def withdraw(hook: mh.HookConfig, payload: dict[str, Any]) -> mh.HookConfig:
         prepared = await prepare(hook, payload)
         assert isinstance(prepared, mh.HookConfig)
-        operation.invalidate("hooks_closed", closing_hooks=True)
+        if operation is None:
+            await manager.drain_session(close=False)
+        else:
+            operation.invalidate("turn_ended")
         return prepared
 
     launch = AsyncMock()
     monkeypatch.setattr(manager, "_prepare_hook", withdraw)
     monkeypatch.setattr(manager._runner, "run_and_wait", launch)
     decision = await manager.fire(
-        HookEvent.BEFORE_TOOL_CALL, {"tool": {"name": "demo", "args": {}}}, operation=operation
+        event, {"tool": {"name": "demo", "args": {}}}, operation=operation, scope="turn" if operation else "detached"
     )
     assert decision.invalidated
     launch.assert_not_awaited()
@@ -344,8 +354,10 @@ def test_merge_orders_workdir_native_workdir_user_managed_user_native(tmp_path: 
     assert [h.id for h in merged.file.hooks] == ["wd", workdir["id"], user["id"], "user"]
 
 
-@pytest.mark.parametrize("change", ["mask", "replace_workdir", "replace_input"])
-async def test_installed_hook_rechecks_authorization_before_each_run(tmp_path: Path, change: str) -> None:
+@pytest.mark.parametrize("change", ["mask", "mask_during_check", "replace_workdir", "replace_input"])
+async def test_installed_hook_rechecks_authorization_before_each_run(
+    tmp_path: Path, change: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from chrys.foundation.platform import get_platform
     from chrys.service.plugins.bindings import BindingEdit
     from chrys.service.plugins.plan import apply_plan, plan_configure, plan_disable, plan_install
@@ -391,14 +403,21 @@ with open(os.environ["CHRYS_HOOK_RESULT"],"w",encoding="utf-8") as stream:
     payload = {"tool": {"name": "demo", "args": {}}, "cwd": str(work)}
     first = await manager.fire(HookEvent.BEFORE_TOOL_CALL, payload)
     assert first.blocked and "format required" in first.block_reason
-    if change == "mask":
+    if change in ("mask", "mask_during_check"):
         mask = plan_disable(directory, "acme/format", scope="workdir", primary_cwd=work)
-        apply_plan(directory, mask, confirm_digest=mask.plan_digest)
-        assert not read_catalog(work).hooks
+        if change == "mask":
+            apply_plan(directory, mask, confirm_digest=mask.plan_digest)
+        else:
+            digest = mh._digest
+
+            def mask_while_hashing(path: Path) -> str:
+                apply_plan(directory, mask, confirm_digest=mask.plan_digest)
+                return digest(path)
+
+            monkeypatch.setattr(mh, "_digest", mask_while_hashing)
     elif change == "replace_input":
         rules.rename(tmp_path / "old-rules")
         rules.mkdir()
-        assert not read_catalog(work).hooks
     else:
         work.rename(tmp_path / "old-work")
         work.mkdir()
@@ -406,3 +425,5 @@ with open(os.environ["CHRYS_HOOK_RESULT"],"w",encoding="utf-8") as stream:
         assert read_catalog(work).hooks
     later = await manager.fire(HookEvent.BEFORE_TOOL_CALL, payload)
     assert later.blocked and "format required" not in later.block_reason
+    if change != "replace_workdir":
+        assert not read_catalog(work).hooks

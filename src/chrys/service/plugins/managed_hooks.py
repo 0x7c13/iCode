@@ -41,8 +41,8 @@ from chrys.service.hooks.runner import HookResult
 from chrys.service.hooks.schema import HookConfig, HookRun, HookSettings, MergedHooksFile
 from chrys.service.plugins.errors import ManifestError, StateError, StoreCorruptionError
 from chrys.service.plugins.manifest import ComponentSpec, PluginManifest, load_yaml_strict
-from chrys.service.plugins.resolver import resolve_scope_view
-from chrys.service.plugins.state import load_state
+from chrys.service.plugins.resolver import admission_is_current, resolve_scope_view
+from chrys.service.plugins.state import PluginState, load_state
 
 _SCHEMA = 1
 _KNOWN_SUFFIXES = frozenset({".py", ".ps1", ".sh", ".bash", ".zsh", ".js", ".mjs", ".rb", ".pl"})
@@ -548,7 +548,7 @@ def _digest(path: Path) -> str:
 _VERIFIED: set[tuple[Any, ...]] = set()
 
 
-def _verify_effective(target: ManagedTarget) -> None:
+def _verify_effective(target: ManagedTarget) -> PluginState:
     """The grant must belong to the plugin's resolved effective activation for this directory."""
     config_dir = get_platform().config_dir
     try:
@@ -565,7 +565,7 @@ def _verify_effective(target: ManagedTarget) -> None:
             target.grant_id,
         )
         if key in _VERIFIED:
-            return
+            return state
         view = resolve_scope_view(config_dir, state, scope.scope_key, only_plugin=target.plugin_id, bindings_only=True)
     except (StateError, StoreCorruptionError, OSError, ValueError) as exc:
         raise _Refused("Plugin authorization could not be verified.") from exc
@@ -581,13 +581,13 @@ def _verify_effective(target: ManagedTarget) -> None:
                 if len(_VERIFIED) > 64:
                     _VERIFIED.clear()
                 _VERIFIED.add(key)
-            return
+            return state
     raise _Refused("The plugin grant for this hook is no longer active here.")
 
 
 def _authorize(target: ManagedTarget, hook: HookConfig, payload: dict[str, Any]) -> HookConfig:
     """Re-check authorization, files and references; return the plain command hook to run."""
-    _verify_effective(target)
+    state = _verify_effective(target)
 
     try:
         real_root = Path(os.path.realpath(target.root))
@@ -608,8 +608,12 @@ def _authorize(target: ManagedTarget, hook: HookConfig, payload: dict[str, Any])
             argv = [str(script)]
         else:
             argv = build_script_command(script)
-    except OSError as exc:
-        raise _Refused("The hook files cannot be verified.") from exc
+        if not admission_is_current(
+            get_platform().config_dir, state, target.fallback_cwd or None, target.execution_scope
+        ):
+            raise _Refused("Plugin authorization changed while preparing the hook.")
+    except (OSError, StateError, ValueError) as exc:
+        raise _Refused("The hook files or authorization cannot be verified.") from exc
 
     env: dict[str, str] = {}
     for name, ref in target.env:

@@ -5018,7 +5018,7 @@
       ],
       "HookManager._run_one_blocking": [
         ["awaitable", "await trace.started(hook_id=hook.id, hook_event=str(dispatch.event), execution_mode=hook.execution.mode, detach=hook.execution.detach, delivery=hook.execution.delivery, scope=dispatch.scope, drain_scope=dispatch.scope)", "unresolved"],
-        ["wrapper", "await self._run_blocking(hook, envelope, waited_at='none' if dispatch.scope == 'detached' else 'call', run=run, operation=dispatch.operation)", "unresolved", "chrys.service.hooks.manager.HookManager._run_blocking"],
+        ["wrapper", "await self._run_blocking(hook, envelope, run, dispatch)", "unresolved", "chrys.service.hooks.manager.HookManager._run_blocking"],
         ["wrapper", "await self._report(self._finish_run(run, outcome=HookOutcome.CANCELLED))", "unresolved", "chrys.service.hooks.manager.HookManager._report"],
         ["wrapper", "await self._report(self._finish_run(run, outcome=HookOutcome.CANCELLED))", "unresolved", "chrys.service.hooks.manager.HookManager._report"],
         ["wrapper", "await self._report_end(self._finish_run(run, outcome=outcome, result=result), trace, outcome=outcome, exit_code=result.exit_code, timed_out=result.timed_out)", "unresolved", "chrys.service.hooks.manager.HookManager._report_end"],
