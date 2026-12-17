@@ -36,6 +36,7 @@ from chrys.service.mutations.snapshot_files import (
     read_rollback_snapshot,
     rollback_snapshot_for_target,
     rollback_snapshot_paths,
+    snapshot_target,
     snapshot_target_turn,
     snapshot_target_turns,
     write_rollback_snapshot,
@@ -800,7 +801,7 @@ class RollbackController:
 
         resume_at = await self._lifecycle._restore_resume()
         try:
-            snapshot = self._publish_rollback_snapshot(
+            snapshot = await self._publish_rollback_snapshot(
                 session_dir, sid, target_turn, transition_owner, lock_timeout_seconds
             )
         except (OSError, ValueError) as exc:
@@ -939,12 +940,22 @@ class RollbackController:
             if result.reached_target:
                 await self._bus.publish(result)
 
-    def _publish_rollback_snapshot(
+    async def _publish_rollback_snapshot(
         self, session_dir: Path | None, sid: str, target_turn: int, owner: str, timeout: float
     ) -> RollbackSnapshot | None:
         """Publish the complete positive-turn checkpoint while holding the session write lock."""
         if session_dir is None or (chosen := rollback_snapshot_for_target(session_dir, target_turn)) is None:
             return None
+        _, agent = snapshot_target(chosen)
+        cwd = self._lifecycle.rollback_agent_cwd(agent.primary_cwd if agent else "")
+        if (
+            agent
+            and ":agent/" in agent.name
+            and await self._lifecycle.resolve_managed_restore_agent(agent.name, agent.profile_id, cwd) is None
+        ):
+            raise ValueError(f"Managed agent '{agent.name}' is unavailable in the target workspace.")
+        # Rollback keeps the current session model, even when the snapshot used a native agent.
+        await self._lifecycle.check_restore_models(cwd, self._settings_handle.settings)
         lock_path = self._session.session_write_lock_path(sid)
         if lock_path is None:
             raise OSError("session state store is unavailable")
@@ -960,6 +971,8 @@ class RollbackController:
             )
             if snapshot is None:
                 return None
+            if snapshot.agent != agent:
+                raise ValueError("The snapshot agent changed during rollback.")
             write_checkpoint(primary, snapshot.payload)
             self._permits.commit_session_transition(owner)
             if self._state_store is not None:
