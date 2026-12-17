@@ -147,6 +147,7 @@ def _rollback_records(directory):
                 "unknown",
                 "foreign",
                 "workflow",
+                "disabled-managed-agent",
                 "modern-publish",
                 "patch-publish",
             )
@@ -199,6 +200,9 @@ async def test_refusal_preserves_checkpoint_files_commands_and_next_save(
             envelope["meta"]["session_id"] = "other-session"
         elif fault == "workflow":
             envelope["meta"]["kind"] = "workflow"
+        elif fault == "disabled-managed-agent":
+            engine.session.surface = SessionSurface.TUI
+            envelope["meta"].update(agent_profile="acme/review:agent/reviewer", agent_profile_id="agent_prior")
         elif fault == "patch-publish":
             del envelope["state"]["turn_counter"]
             envelope["meta"]["custom_title"] = "old title"

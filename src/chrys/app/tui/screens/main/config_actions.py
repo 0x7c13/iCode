@@ -202,16 +202,20 @@ class RuntimeConfigController:
         )
 
     async def on_model_picked(self, profile_id: str) -> None:
-        """Persist a picked model profile and request a backend settings reload.
-
-        The pick is for this session and the default together, so it also ends
-        the session's own model (a prompt shortcut's, a restored session's).
-        """
+        """Pick managed models for this session only. Native picks also update the default."""
         if self._services.execution_busy() or self._state.transition_busy:
             return
-        from chrys.foundation.events.types import SettingsReload
+        from chrys.foundation.events.types import SessionOnlySwitch, SettingsReload
         from chrys.service.profiles.models.env_bridge import activate_model_profile
 
+        if ":model/" in profile_id:
+            switch = SessionOnlySwitch(model_profile=profile_id)
+            await self._services.bus.publish(switch)
+            if switch.model_left_out:
+                self._explain_model_lock()
+            elif switch.applied:
+                self._callbacks.user_picked()
+            return
         try:
             await asyncio.to_thread(activate_model_profile, profile_id)
         except Exception as exc:
