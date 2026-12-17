@@ -28,7 +28,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from chrys.foundation import guard
 from chrys.foundation.models.hook_executions import HookExecutionView, HookWaitPoint
@@ -119,6 +119,7 @@ class _Run:
         "key",
         "output",
         "payload_text",
+        "private_result",
         "recorded",
         "retry",
         "run_id",
@@ -142,6 +143,7 @@ class _Run:
         self.key: int | None = None
         """Its entry in the runs in flight; None until queued, and for a detached run."""
         self.recorded = recorded
+        self.private_result = False
         """Whether the run log records it."""
         self.payload_text = payload_text
         """The payload file's text, serialized once when the run is made; None when the
@@ -324,8 +326,12 @@ class HookManager:
         trajectory_context: TrajectoryContext | None = None,
         origin: InvocationOrigin | None = None,
         operation: HookOperation | None = None,
+        phase: Literal["all", "blocking", "nonblocking"] = "all",
     ) -> HookDecision:
         """Fire every matching hook for *event*.
+
+        *phase* limits the run to the blocking or the non-blocking hooks, so a caller can
+        finish every blocking review of one result before any non-blocking hook sees it.
 
         Args:
             event: The lifecycle point.
@@ -393,8 +399,8 @@ class HookManager:
         # which fires first.  Blocking ``modify`` decisions update the
         # envelope immediately so later blocking hooks can validate the
         # rewritten arguments.
-        blocking = [hook for hook in candidates if hook.execution.mode == "blocking"]
-        nonblocking = [hook for hook in candidates if hook.execution.mode != "blocking"]
+        blocking = [hook for hook in candidates if hook.execution.mode == "blocking" and phase != "nonblocking"]
+        nonblocking = [hook for hook in candidates if hook.execution.mode != "blocking" and phase != "blocking"]
         dispatch = _Dispatch(
             event=event,
             scope=scope,
@@ -738,13 +744,14 @@ class HookManager:
         """Add *run* to the run log, queued for a slot."""
         if self._run_log is None or not run.recorded:
             return _Changed()
+        run.private_result = hook.execution.mode == "blocking" and hook.event in _RESULT_OVERRIDE_EVENTS
         self._run_log.register(
             run_id=run.run_id,
             session_id=self._run_log_session_id,
             hook=hook,
             source=self._hook_sources.get(id(hook), ""),
             source_path=self._hook_source_paths.get(id(hook), ""),
-            payload_text=run.payload_text or "",
+            payload_text="" if run.private_result else (run.payload_text or ""),
             tool_name=run.tool_name,
             tool_call_id=run.tool_call_id,
             sub_agent=run.sub_agent,
@@ -797,7 +804,15 @@ class HookManager:
         removed = run.key is not None and self._executions.pop(run.key, None) is not None
         if self._run_log is None or not run.recorded:
             return _Changed(executions=removed)
-        if result is None:
+        if run.private_result:
+            ended = self._run_log.finish(
+                run.run_id,
+                outcome=outcome,
+                exit_code=result.exit_code if result else None,
+                effect=effect,
+                applied=HookRunApplied(not_applied=applied.not_applied) if applied else None,
+            )
+        elif result is None:
             ended = self._run_log.finish(
                 run.run_id,
                 outcome=outcome,
@@ -1127,6 +1142,10 @@ class HookManager:
 
     # ── internals ────────────────────────────────────────────────────
 
+    async def _prepare_hook(self, hook: HookConfig, payload: dict[str, Any]) -> HookConfig | HookResult:
+        """Resolve a queued hook just before launch, or return its refusal."""
+        return hook
+
     async def _run_blocking(
         self,
         hook: HookConfig,
@@ -1157,11 +1176,16 @@ class HookManager:
             # quick store (the TUI defers its render), or it delays every
             # run queued behind this one.
             await self._report(self._take_slot(run))
-            # Checked last, with no wait before the start: nothing can withdraw it in between.
             if operation is not None and not operation.pending:
                 return None
+            prepared = await self._prepare_hook(hook, payload)
+            # The session may have ended while a managed hook verified its grant.
+            if operation is not None and not operation.pending:
+                return None
+            if isinstance(prepared, HookResult):
+                return prepared
             run.output = HookResult(hook_id=hook.id, exit_code=None)
-            return await self._runner.run_and_wait(hook, payload, payload_text=run.payload_text, result=run.output)
+            return await self._runner.run_and_wait(prepared, payload, payload_text=run.payload_text, result=run.output)
 
     def _drop_withdrawn_job(self, job: OutboxJob | None, operation: HookOperation | None) -> None:
         """End *job*, written for *operation* and never handed to a run, when the operation was withdrawn.
@@ -1386,10 +1410,14 @@ class HookManager:
                     if trace is not None:
                         trace.finished_soon(outcome=HookOutcome.CANCELLED)
                     return HookResult(hook_id=hook.id, exit_code=None)
-                run.output = HookResult(hook_id=hook.id, exit_code=None)
-                result = await self._runner.run_and_wait(
-                    hook, payload, payload_text=run.payload_text, result=run.output
-                )
+                prepared = await self._prepare_hook(hook, payload)
+                if isinstance(prepared, HookResult):
+                    result = prepared
+                else:
+                    run.output = HookResult(hook_id=hook.id, exit_code=None)
+                    result = await self._runner.run_and_wait(
+                        prepared, payload, payload_text=run.payload_text, result=run.output
+                    )
         except asyncio.CancelledError:
             if job is not None and hook.execution.delivery == "durable":
                 logger.info(
@@ -1561,10 +1589,12 @@ def _unusable_result(event: HookEvent, result: HookResult) -> str:
     a newer hook expects). Taken as allow, either would let the operation through
     unchecked, though the hook meant to decide it; counted as failed, ``on_error`` decides.
     """
-    if event not in GATED_EVENTS or _result_failed(result):
+    if _result_failed(result):
         return ""
-    if result.result_file == "invalid":
+    if result.result_file == "invalid" and (event in GATED_EVENTS or event in _RESULT_OVERRIDE_EVENTS):
         return "invalid_result_file"
+    if event not in GATED_EVENTS:
+        return ""
     action = result.decision.get("action")
     if action not in (None, "") and not (isinstance(action, str) and action.lower() in _KNOWN_ACTIONS):
         return "unknown_action"
@@ -1668,6 +1698,8 @@ def _apply_result_override_to_envelope(envelope: dict[str, Any], result_override
     result = envelope.get("result")
     if isinstance(result, dict):
         result["text"] = result_override
+        if result_override == "":
+            result["image_count"] = 0
 
 
 def _merge_blocking_result(
@@ -1689,6 +1721,15 @@ def _merge_blocking_result(
     on_error = hook.execution.on_error
     failed = _result_failed(result)
 
+    if event in _RESULT_OVERRIDE_EVENTS:
+        if decision.result_override == "":
+            return None
+        if on_error == "block" and failed:
+            decision.result_override = ""
+            decision.extra_context.clear()
+            if envelope is not None:
+                _apply_result_override_to_envelope(envelope, "")
+            return None
     if failed:
         msg_kind = _result_failure_label(result)
         if on_error == "block" and event in GATED_EVENTS:
@@ -1746,6 +1787,8 @@ def _merge_blocking_result(
     override = result.decision.get("result_override")
     if event in _RESULT_OVERRIDE_EVENTS and isinstance(override, str):
         decision.result_override = override
+        if not override:
+            decision.extra_context.clear()
         # Write it back so the next hook reads the text this one produced, as an
         # argument override already does for ``tool.args``. Without this each hook
         # washes out the original independently and the last one wins, so a chain
