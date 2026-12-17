@@ -626,7 +626,7 @@ class AcpSessionManager:
     def read_agent_profile(self, name: str) -> dict[str, JsonValue]:
         """Return one agent profile as JSON-like data with launch secrets masked."""
         self.load_registries()
-        profile = self._agent_registry.resolve_selector(name)
+        profile = self._agent_registry.get(name) or self._agent_registry.resolve_selector(name)
         if profile is None:
             raise _agent_profile_not_found(name, self._agent_registry)
         data = jsonable_dataclass(profile)
@@ -1088,7 +1088,7 @@ class AcpSessionManager:
             if warnings is not None:
                 warnings.extend(settings_warning_events(session_loaded))
             host, title_updater = self._build_host(
-                profile_name=profile.name,
+                profile_name=self._profile_name,
                 cwd=resolved_cwd,
                 loaded_settings=session_loaded,
                 workspace=workspace,
