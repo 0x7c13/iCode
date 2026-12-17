@@ -879,6 +879,8 @@ class SuggestionHandler:
         A row expands its own file when chosen, whatever a system command or
         skill of the same name does, so no row is ever disabled.
         """
+        from chrys.service.plugins.resolver import tools_available
+
         return [
             SuggestionItem(
                 value=_prompt_row_value(command),
@@ -888,6 +890,7 @@ class SuggestionHandler:
                 marquee_start=len(f"/{command.name}  ") if command.description else None,
             )
             for command in commands
+            if not command.uses or tools_available(command.uses, self._state.runtime.details.extensions)
         ]
 
     @staticmethod

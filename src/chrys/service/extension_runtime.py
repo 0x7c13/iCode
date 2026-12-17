@@ -40,6 +40,12 @@ class BoundRuntime:
     context: ToolContext
     required: bool
     tool_names: tuple[str, ...]
+    authorization: str = ""
+
+    @property
+    def state_key(self) -> str:
+        """The public binding survives reauthorization, but the old instance state does not."""
+        return f"{self.extension_id}#{self.authorization}" if self.authorization else self.extension_id
 
     def instance(self) -> Any:
         scope = current_extension_scope.get()
@@ -151,14 +157,14 @@ class ExtensionScope:
             record = extension_state.restore(history) if history else {}
             instances: dict[BoundRuntime, Any] = {}
             failed: dict[BoundRuntime, str] = {}
+            missing_snapshots: set[str] = set()
             async with AsyncExitStack() as opening:
                 for runtime in self._runtimes:
                     try:
                         if runtime.extension_id in self.handoff.blocked:
                             raise RuntimeError("the previous instance did not close cleanly")
-                        instance = await runtime.open(
-                            origin, extension_state.snapshot_for(record, runtime.extension_id)
-                        )
+                        snapshot = extension_state.snapshot_for(record, runtime.state_key)
+                        instance = await runtime.open(origin, snapshot)
                     except (Exception, SystemExit) as exc:
                         reason = f"runtime activation failed: {type(exc).__name__}: {exc}"
                         if runtime.required:
@@ -167,6 +173,12 @@ class ExtensionScope:
                         continue
                     opening.push_async_callback(runtime.close, instance, self.handoff.blocked)
                     instances[runtime] = instance
+                    if (
+                        runtime.authorization
+                        and snapshot is None
+                        and inspect.getattr_static(instance, "snapshot", None)
+                    ):
+                        missing_snapshots.add(runtime.extension_id)
                 events = ExtensionEvents(instances) if any(bound.observers for bound in instances) else None
                 if events is not None:
                     if self._restart:
@@ -176,6 +188,8 @@ class ExtensionScope:
                 # Commit only after all cancellable work. A cancelled restore
                 # must unwind resources and leave the registration untouched.
                 warnings = self._project(failed)
+                if history and events and missing_snapshots:
+                    extension_state.withdraw_context(history, missing_snapshots.intersection(events.producers))
                 self.failures = {runtime.extension_id: reason for runtime, reason in failed.items()}
                 self.instances = instances
                 self.events = events

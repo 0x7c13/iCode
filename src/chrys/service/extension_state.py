@@ -8,8 +8,11 @@ import asyncio
 import base64
 import hashlib
 import logging
+from dataclasses import replace
 from itertools import islice
 from typing import TYPE_CHECKING, Any
+
+from chrys.kernel.context_plan import Ledger
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -151,7 +154,7 @@ def checkpoint(state: dict[str, Any], instances: dict[BoundRuntime, Any], events
             data = snapshot()
             if not isinstance(data, bytes) or len(data) > MAX_BYTES:
                 raise ValueError("snapshot() must return at most 1 MiB of bytes")
-            blobs[bound.extension_id] = base64.b64encode(data).decode("ascii")
+            blobs[bound.state_key] = base64.b64encode(data).decode("ascii")
         # A synchronous snapshot can read a cancelled Future, but cannot be
         # interrupted by the host at an await point.
         except Exception, SystemExit, asyncio.CancelledError:
@@ -163,6 +166,7 @@ def checkpoint(state: dict[str, Any], instances: dict[BoundRuntime, Any], events
         "history": _digest(state),
         "instances": blobs,
         "version": events.version if events else None,
+        **({"managed_observers": events.managed_observers} if events and events.managed_observers else {}),
         **(events.history if events else EventHistory()).snapshot(),
     }
 
@@ -175,6 +179,19 @@ def _record(state: dict[str, Any]) -> dict[str, Any]:
 def restore(state: dict[str, Any]) -> dict[str, Any]:
     record = _record(state)
     return record if record and record.get("history") == _digest(state) else {}
+
+
+def withdraw_context(state: dict[str, Any], extensions: set[str]) -> None:
+    """A fresh runtime cannot vouch for its old targets. Preserve placements already in history."""
+    ledger = Ledger.load(state)
+    targets = tuple(
+        replace(t, version=t.version + 1, text=None, display=None)
+        if t.extension in extensions and t.text is not None
+        else t
+        for t in ledger.targets
+    )
+    if targets != ledger.targets:
+        replace(ledger, targets=targets).save(state)
 
 
 def _rebase(
