@@ -1744,6 +1744,9 @@ def main(app_cls: type[ChrysApp] = ChrysApp) -> None:
             registry.load_all()
         model_registry = ModelProfileRegistry()
         model_registry.load_all()
+        from chrys.service.plugins.runtime import discover_profiles
+
+        discover_profiles(root, registry, model_registry)
         loaded = _apply_startup_active_model_selection(parser, bootstrap.loaded, model_registry, args.model)
         state_store = JsonFileStateStore()
         session_title_updater = SessionTitleUpdater(bus, state_store)

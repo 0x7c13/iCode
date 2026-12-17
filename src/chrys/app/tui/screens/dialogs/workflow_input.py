@@ -82,7 +82,11 @@ class WorkflowInputDialog(BaseDialog[WorkflowInputResult]):
         self._locale = locale_controller
         self._model = model
         self._profiles = (
-            [profile for profile in model_registry.list_profiles() if is_model_profile_selectable(profile)]
+            [
+                profile
+                for profile in model_registry.list_profiles(include_managed=False)
+                if is_model_profile_selectable(profile)
+            ]
             if model_registry is not None
             else []
         )

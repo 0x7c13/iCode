@@ -32,6 +32,11 @@ SUPPORTED_HOST_FEATURES: Final[frozenset[str]] = frozenset(
     {
         "skill_text",
         "shortcut_text",
+        "agent",
+        "model",
+        "mcp",
+        "inputs",
+        "bindings",
     }
 )
 
@@ -134,6 +139,8 @@ class ComponentSpec:
     path: str
     default_enabled: bool
     text: TextEntry | None = None
+    profile: dict[str, Any] | None = field(default=None, repr=False)
+    unsupported: str = ""
     entry: str = ""
     alias: str = ""
     runtime: str = ""
@@ -280,6 +287,8 @@ def _text_contract_problem(manifest: PluginManifest, component: ComponentSpec) -
 
 def component_support_problem(manifest: PluginManifest, component: ComponentSpec) -> str | None:
     """The same eligibility rule for inspection, activation and runtime discovery."""
+    if component.kind in PROFILE_SLOTS:
+        return component.unsupported or (None if component.profile is not None else "Missing profile entry.")
     if problem := _text_contract_problem(manifest, component):
         return problem
     if component.text is None:
@@ -817,9 +826,42 @@ _REFERENCE_SLOTS: Final = {
     "agent": {"model", "skills", "mcp", "extensions", "sub_agents", "hooks"},
     "workflow": {"agents", "model"},
     "shortcut": {"agent", "model", "commands"},
-    "mcp": {"command", "args", "cwd"},
+    "mcp": {"command", "args", "cwd", "read_paths", "write_paths"},
+    "model": {"api_key"},
 }
 _MCP_SETTINGS: Final = {"tool_name_prefix", "allowed_tools", "request_timeout", "timeout", "max_tool_result_tokens"}
+
+
+PROFILE_SLOTS: Final = {
+    "agent": frozenset({"mcp", "model", "sub_agents"}),
+    "model": frozenset({"api_key"}),
+    "mcp": frozenset(_MCP_SETTINGS | _REFERENCE_SLOTS["mcp"] | {"env", "headers"}),
+}
+
+
+def _profile_entry(manifest: PluginManifest, comp: ComponentSpec, files: Mapping[str, bytes]) -> ComponentSpec:
+    raw = files.get(comp.path)
+    if raw is None:
+        raise ManifestError(f"Missing profile {comp.path!r}.", code="missing_component_file")
+    slots = manifest.bindings.get(comp.component_id, {})
+    unknown = (set(comp.raw) - _TEXT_COMPONENT_KEYS) | (set(slots) - PROFILE_SLOTS[comp.kind])
+    unknown = {key for key in unknown if not key.startswith("x-")}
+    unknown.update((set(manifest.requires_features) | set(comp.requires_features)) - SUPPORTED_HOST_FEATURES)
+    unknown.update(key for key in comp.inputs if not manifest.inputs[key].is_known_type)
+    if unknown:
+        return replace(
+            comp, unsupported=f"{comp.component_id} requires unsupported features or fields: {sorted(unknown)}."
+        )
+    try:
+        data = load_yaml_strict(raw.decode("utf-8-sig"), source_label=comp.path)
+    except UnicodeDecodeError as exc:
+        raise ManifestError(f"Invalid UTF-8 in {comp.path!r}.", code="invalid_component_encoding") from exc
+    if not isinstance(data, dict):
+        raise ManifestError(f"Expected a profile mapping in {comp.path!r}.", code="invalid_profile")
+    from chrys.service.plugins.bindings import validate_profile
+
+    validate_profile(comp.kind, data, slots, comp.path)
+    return replace(comp, profile=data)
 
 
 def _binding_keys(kind: str, slots: Mapping[str, Any]) -> dict[str, list[str]]:
@@ -916,7 +958,10 @@ def parse_package_manifest(
     for cid, comp in components.items():
         if roots is not None and cid not in roots:
             continue
-        if _text_contract_problem(manifest, comp) is None:
+        if comp.kind in PROFILE_SLOTS:
+            comp = _profile_entry(manifest, comp, files)
+            components[cid] = comp
+        elif _text_contract_problem(manifest, comp) is None:
             key = (comp.kind, comp.path)
             if key not in entries:
                 entries[key] = _read_text_entry(comp, files)
