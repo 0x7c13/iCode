@@ -1,6 +1,6 @@
 # 插件与 Bundle
 
-用插件把团队常用的 Skill、快捷指令、Agent、模型、MCP 服务、Python 扩展和脚本 Hook 放在一起，按项目启用或全局共享。例如，团队可以把代码评审规则写成 Skill，再用快捷指令生成评审摘要。
+用插件把团队常用的 Skill、快捷指令、Agent、模型、MCP 服务、Python 扩展、工作流和脚本 Hook 放在一起，按项目启用或全局共享。例如，团队可以把代码评审规则写成 Skill，再用快捷指令生成评审摘要。
 
 插件用 `icode.plugin.yaml` 声明组件。`icode plugin pack` 把清单和包内文件打成一个可分发的 **Bundle**（`.icode-plugin.zip`）。你也可以直接从本地目录、本地 ZIP、HTTPS ZIP 或 Git 仓库安装。
 
@@ -153,6 +153,36 @@ icode plugin configure acme/check-kit --scope workdir --set strict=true
 在 `components` 下声明 `hook/format: {path: hooks/format.yaml, entry: format}`。在原生 Hook 文件中给 ID 为 `format` 的条目设置 `run: {type: script, path: format.py}`。脚本放在 `hooks/format.py`。同包内同一事件和阶段的 Hook 按清单声明顺序运行，不受 `--select` 参数顺序影响。Hook 默认关闭，使用 `--select hook/format` 显式选择。支持阻塞和非阻塞执行，不支持分离进程或持久投递。
 
 在 `bindings` 下按组件 ID 配置 `interpreter: {input: python}`、`args` 和 `env`。解释器须声明为 `interpreter` 输入。凭据通过 `env` 绑定 `secret` 引用。默认的 Python 脚本使用 iCode 当前解释器，不自动安装依赖。修改脚本后需更新插件并重新授权。
+
+## 分发工作流
+
+工作流可以把节点里的名称映射到同包的 Agent 和模型。这两个组件只供工作流使用时，可关闭默认启用。
+
+```yaml
+plugin_api: 1
+id: acme/review-kit
+version: 1.0.0
+components:
+  workflow/check: {path: workflows/check.py}
+  agent/reviewer: {path: reviewer.yaml, default_enabled: false}
+  model/local: {path: local.yaml, default_enabled: false}
+bindings:
+  workflow/check:
+    agents: {Reviewer: {ref: agent/reviewer}}
+    models: {Local: {ref: model/local}}
+```
+
+在工作流节点中指定 `profile="Reviewer", model="Local"`。如需自备 Python，声明 `interpreter` 类型的输入并在工作流绑定中用 `interpreter: {input: python}` 指向它。包内工作流不能通过 `[tool.chrys] python` 设置解释器。
+
+安装后运行 `icode workflow list` 查看限定名。用 `icode workflow run acme/review-kit:workflow/check --trust` 确认源码和环境。核对列出的插件组件后，在同一命令上加 `--confirm-bindings <摘要>`。原生工作流使用插件时也需要确认绑定。绑定发生变化后，旧会话仍可查看，请重新预览并新建会话。
+
+给工作流中的原生 Code 节点挂载 MCP 时用 `--consumer workflow:Code`。单独的 `--consumer Code` 只影响聊天。
+
+## 管理与验证
+
+在 TUI 中输入 `/plugins` 查看插件，输入 `/plugins show acme/review-kit` 查看设置与绑定。用 `/plugins install ./review-kit --scope workdir` 预览并确认变更。
+
+用 `icode plugin test acme/review-kit workflow/check` 或 `/plugins test acme/review-kit workflow/check` 单独确认一次验证。加载工作流会执行模块顶层代码，不会运行节点或保存信任记录。将组件换成已挂载的 `mcp/git` 可连接该服务并列出工具。脚本可先加 `--json` 查看预览，再传入 `--confirm <摘要>`。
 
 ## 包根目录与大小限制
 

@@ -19,7 +19,12 @@ from chrys.foundation.trajectory.keys import load_or_create_fingerprint_key
 from chrys.service.plugins.bindings import consumer_name, model_target
 from chrys.service.plugins.errors import PluginError
 from chrys.service.plugins.managed_extensions import ManagedExtension
-from chrys.service.plugins.resolver import ResolvedPluginView, resolve_scope_view
+from chrys.service.plugins.resolver import (
+    ManagedSkillEntry,
+    ResolvedPluginView,
+    admission_is_current,
+    resolve_scope_view,
+)
 from chrys.service.plugins.state import load_state
 from chrys.service.profiles.agents.loader import parse_agent_mapping, parse_mcp_server
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
@@ -62,6 +67,11 @@ class Selection:
     agent: str
     children: tuple[str, ...]
     models: tuple[str, ...]
+    role: str = "chat"
+
+    @property
+    def consumers(self) -> list[str]:
+        return [consumer_name(self.agent, child, role=self.role) for child in ("", *self.children)]
 
 
 @dataclass(frozen=True)
@@ -81,10 +91,11 @@ class Catalog:
     extensions: dict[str, list[ManagedExtension]] = field(default_factory=dict)
     hooks: list[tuple[dict[str, Any], Path, str]] = field(default_factory=list)
     servers: dict[str, list[BoundMCPServer]] = field(default_factory=dict)
-    identities: dict[str, list[str]] = field(default_factory=dict)
+    identities: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     blocked: set[str] = field(default_factory=set)
     targets: dict[str, dict[str, str]] = field(default_factory=dict)
     model_refs: dict[str, dict[str, object]] = field(default_factory=dict)
+    skills: tuple[ManagedSkillEntry, ...] = ()
 
     def publish(self, agents: AgentProfileRegistry | None, models: ModelProfileRegistry | None) -> None:
         if agents is not None:
@@ -98,12 +109,12 @@ class Catalog:
                 raise ValueError("Selected managed model is unavailable. Select an authorized model.")
 
     def admission(self, selection: Selection) -> Admission:
-        names = [consumer_name(selection.agent), *(consumer_name(selection.agent, c) for c in selection.children)]
+        names = selection.consumers
         names.extend(selection.models)
         names.append("*")
         if self.blocked.intersection(names):
             raise ValueError("Managed plugin authorization is no longer valid. Re-enable the plugin and reload.")
-        pins = [pin for name in names for pin in self.identities.get(name, ())]
+        pins = [pin for name in names for _, pin in self.identities.get(name, ())]
         env = {
             ref["env"] for name in names for server in self.servers.get(name, ()) for ref in server.credentials.values()
         }
@@ -116,8 +127,8 @@ class Catalog:
         return Admission(selection, canonical_sha256(pins) if pins else "", keys, credential_stamp(keys))
 
 
-def catalog_from_view(view: ResolvedPluginView) -> Catalog:
-    catalog = Catalog()
+def catalog_from_view(view: ResolvedPluginView, *, workflow: bool = False) -> Catalog:
+    catalog = Catalog(skills=view.skills)
     for item in view.plugins:
         act = item.activation
         if not act or item.status in ("inactive", "masked"):
@@ -129,7 +140,16 @@ def catalog_from_view(view: ResolvedPluginView) -> Catalog:
             catalog.blocked.update(r["consumer"] for r in act.choices.mounts.values())
             catalog.blocked.update(consumer_name(f"{item.plugin_id}:{root}") for root in act.selected_roots)
             continue
+        chat_only = set()
         for mount in item.bindings.get("mounts", {}).values():
+            if workflow and mount["consumer"].startswith("chat:"):
+                # An explicit chat attachment is not a dependency of the
+                # agent's manifest, even if the agent itself is managed.
+                agent_id = mount["consumer"].removeprefix(f"chat:{item.plugin_id}:")
+                slots = item.manifest.bindings.get(agent_id, {}) if item.manifest else {}
+                if not any(edge["ref"] == mount["ref"] for edge in slots.get(mount["slot"], ())):
+                    chat_only.add((mount["consumer"], mount["ref"]))
+                continue
             if mount.get("status") == "stale":
                 catalog.blocked.add(mount["consumer"])
             elif not mount["consumer"].startswith(f"chat:{item.plugin_id}:agent/"):
@@ -145,11 +165,16 @@ def catalog_from_view(view: ResolvedPluginView) -> Catalog:
             comp = manifest.components[cid]
             path = grant.consumer_path
             consumer = node["consumer"]
+            if (consumer, cid) in chat_only:
+                continue
             identity = canonical_sha256([view.execution_scope, grant.to_dict()])
             root = not path.hops
             # The route is a selectable name. Saved model IDs and admission also identify the origin.
             target = path_safe_key(ref.to_dict(), prefix=f"{route}@") if root and comp.kind == "model" else consumer
-            catalog.identities.setdefault(target, []).append(identity)
+            # A workflow node can explicitly override its agent's private model.
+            if workflow and comp.kind == "model" and not root and path.hops[-1].slot == "model":
+                target = f"{consumer}:{route}"
+            catalog.identities.setdefault(target, []).append((route, identity))
             if comp.kind == "agent":
                 raw = parse_agent_mapping(dict(comp.profile or {}), Path(comp.path))
                 raw.id = path_safe_key(ref.to_dict(), prefix="agent_")
@@ -166,7 +191,7 @@ def catalog_from_view(view: ResolvedPluginView) -> Catalog:
                     catalog.private_agents[consumer] = agent
             elif comp.kind == "model":
                 raw_model = parse_model_mapping(dict(comp.profile or {}), Path(comp.path))
-                mid = target if root else f"{consumer}:{route}"
+                mid = target if root or path.hops[-1].slot == "models" else f"{consumer}:{route}"
                 model = BoundModelProfile(
                     **vars(replace(raw_model, id=mid, name=route if root else mid)),
                     binding=identity,
@@ -227,14 +252,17 @@ def catalog_from_view(view: ResolvedPluginView) -> Catalog:
     return catalog
 
 
-def read_catalog(cwd: str | Path | None) -> Catalog:
+def read_catalog(cwd: str | Path | None, *, workflow: bool = False) -> Catalog:
     directory = get_platform().config_dir
     with guard.host_storage():
         state = load_state(directory)
     if not state.persisted:
         return Catalog()
     scope = state.resolve_scope("workdir" if cwd else "user", cwd or None)
-    return catalog_from_view(resolve_scope_view(directory, state, scope.scope_key, bindings_only=True))
+    view = resolve_scope_view(directory, state, scope.scope_key, bindings_only=not workflow, load_resources=workflow)
+    if workflow and not admission_is_current(directory, state, str(cwd) if cwd else None, scope.scope_key):
+        raise ValueError("Workflow plugin bindings changed. Preview the workflow again.")
+    return catalog_from_view(view, workflow=workflow)
 
 
 def restorable_agent(cwd: str, name: str, saved_id: str) -> AgentProfile | None:
@@ -272,35 +300,40 @@ def prepare_profiles(
     agents: AgentProfileRegistry | None,
     models: ModelProfileRegistry | None,
     settings: Settings,
-) -> tuple[Catalog, Admission, AgentProfile, AgentProfileRegistry | None, ModelProfileRegistry | None]:
+    *,
+    catalog: Catalog | None = None,
+    agent_alias: str = "",
+    node_model: ModelProfile | None = None,
+) -> tuple[Catalog, Admission, AgentProfile, AgentProfileRegistry, ModelProfileRegistry]:
     from chrys.service.profiles.models.resolver import resolve_for_agent
 
-    catalog = profile_catalog(cwd)
-    if ":agent/" in profile.name:
-        selected = catalog.agents.get(profile.name)
-        if not selected or selected.id != profile.id or selected.sub_agent_only:
-            raise ValueError("The selected managed agent is unavailable. Select an authorized agent.")
-        profile = selected
+    # Workflow nodes share a single admitted catalog. Only the selected node
+    # model matters there, an unused workflow fallback can be unavailable.
+    role = "workflow" if catalog is not None and not isinstance(profile, BoundAgentProfile) else "chat"
+    if catalog is None:
+        catalog = profile_catalog(cwd)
+        catalog.check_models(settings)
+        if ":agent/" in profile.name:
+            selected = catalog.agents.get(profile.name)
+            if not selected or selected.id != profile.id or selected.sub_agent_only:
+                raise ValueError("The selected managed agent is unavailable. Select an authorized agent.")
+            profile = selected
     agents = copy(agents) if agents else AgentProfileRegistry()
     models = copy(models) if models else ModelProfileRegistry()
     catalog.publish(agents, models)
-    models.managed.update(catalog.private_models)
-    catalog.check_models(settings)
+    parent = agent_alias or profile.name
 
-    def attach(agent: AgentProfile, consumer: str) -> AgentProfile:
-        mid = agent.model.profile_id
-        if (
-            mid
-            and ":model/" in mid
-            and mid not in catalog.models
-            and not (mid.startswith(f"{consumer}:") and mid in catalog.private_models)
-        ):
+    def attach(agent: AgentProfile, consumer: str, *, explicit_model: bool = False) -> AgentProfile:
+        mid = agent.model.profile_id if not explicit_model else ""
+        if mid.startswith(f"{consumer}:") and mid in catalog.private_models:
+            models.managed[mid] = catalog.private_models[mid]
+        elif ":model/" in mid and mid not in catalog.models:
             raise ValueError("A bound model is unavailable.")
         if (target := catalog.targets.get(consumer)) and (
             target["profile"] != agent.id or target["parent"] != profile.id
         ):
             raise ValueError("The native agent changed. Review the attachment again.")
-        if reference := catalog.model_refs.get(consumer):
+        if not explicit_model and (reference := catalog.model_refs.get(consumer)):
             selected_model = models.get(agent.model.profile_id)
             if not selected_model or any(v != reference[k] for k, v in model_target(selected_model).items()):
                 raise ValueError("Reload the native model before using this binding.")
@@ -316,12 +349,14 @@ def prepare_profiles(
         ]
         return replace(agent, tools=replace(agent.tools, mcp=[*agent.tools.mcp, *mounted]))
 
-    profile = attach(profile, consumer_name(profile.name))
+    profile = attach(profile, consumer_name(parent, role=role), explicit_model=node_model is not None)
     children = []
-    active = resolve_for_agent(models, settings, profile)
+    active = node_model or resolve_for_agent(models, settings, profile)
+    if isinstance(active, BoundModelProfile):
+        models.managed[active.id] = active
     used_models = [active.id]
     for ref in profile.sub_agents.agents:
-        consumer = consumer_name(profile.name, ref.profile)
+        consumer = consumer_name(parent, ref.profile, role=role)
         sub = catalog.private_agents.get(consumer) if ":agent/" in ref.profile else agents.get(ref.profile)
         if not sub:
             if ":agent/" in ref.profile:
@@ -334,7 +369,7 @@ def prepare_profiles(
         if adjusted is not sub or consumer in catalog.private_agents:
             agents.managed[ref.profile] = adjusted
         used_models.append(resolve_for_agent(models, settings, adjusted, fallback=active).id)
-    admission = catalog.admission(Selection(profile.name, tuple(children), tuple(used_models)))
+    admission = catalog.admission(Selection(parent, tuple(children), tuple(used_models), role))
     for mid in used_models:
         bound = models.managed.get(mid)
         if isinstance(bound, BoundModelProfile):
