@@ -143,6 +143,9 @@ class HookRun:
     env: dict[str, str] = field(default_factory=dict)
     """Extra env vars; merged over Chrys's sanitized parent process env."""
 
+    bound: bool = False
+    """A host-resolved command with a literal environment and working directory."""
+
     cwd: str = ""
     """Working directory.  Supports template vars: ``${workspace_cwd}``,
     ``${chrys_home}``, ``${session_id}``, ``${profile}``.  Empty falls

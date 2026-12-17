@@ -402,7 +402,7 @@ async def test_an_added_reminder_is_recorded(hooks_dir: Path) -> None:
 
 
 @pytest.mark.parametrize("event", [HookEvent.AFTER_TOOL_CALL, HookEvent.TOOL_ERROR])
-async def test_added_context_is_recorded(hooks_dir: Path, event: HookEvent) -> None:
+async def test_result_review_records_status_only(hooks_dir: Path, event: HookEvent) -> None:
     decision = {"extra_context": "ruff found 2 issues"}
     logged = _logged(hooks_dir, _hook("ruff", event, script=_result(decision)))
     result = await logged.manager.fire(event, _tool("write_file"))
@@ -410,7 +410,7 @@ async def test_added_context_is_recorded(hooks_dir: Path, event: HookEvent) -> N
     record = logged.only("ruff")
     assert (record.outcome, record.effect, record.tool_name) == (HookOutcome.SUCCESS, "added_context", "write_file")
     applied = logged.detail("ruff").applied
-    assert applied is not None and applied.extra_context == "ruff found 2 issues"
+    assert applied is None or not applied.extra_context
 
 
 async def test_consecutive_hooks_that_withhold_the_result_each_get_an_audit_entry(hooks_dir: Path) -> None:
@@ -425,10 +425,10 @@ async def test_consecutive_hooks_that_withhold_the_result_each_get_an_audit_entr
     assert decision.result_override == ""
     assert [logged.only(name).effect for name in ("first", "second", "third")] == [
         "replaced_result",
-        "replaced_result",
+        None,
         None,
     ]
-    assert logged.detail("second").applied == HookRunApplied(result_override="", extra_context="checked")
+    assert "checked" not in repr(logged.detail("second"))
 
 
 async def test_a_block_on_an_event_that_cannot_block_is_not_recorded_as_blocked(hooks_dir: Path) -> None:

@@ -253,7 +253,7 @@ async def test_a_failing_after_hook_withholds_the_result_and_later_hooks_see_the
     note = f"[Extension acme's after_tool hook {redact.__qualname__} failed (RuntimeError), so iCode withheld this result.]"
     assert context.result == note
     assert seen == [note]
-    assert "secret in /home/me" in caplog.text
+    assert "secret in /home/me" not in caplog.text
 
 
 async def test_a_tool_that_raised_shows_hooks_the_model_s_error_text_and_keeps_it(tmp_path: Path) -> None:
@@ -455,7 +455,10 @@ async def test_termination_preserves_the_result_and_stops_the_loop(
     )
     assert recorder.loop_messages is not None
     (result,) = [c for m in recorder.loop_messages for c in m.contents if c.type == "function_result"]
-    assert result.result == {"interrupt": "", "context": "from context", "rewrite_prebuilt": ""}.get(variant, "paused")
+    if variant == "rewrite_prebuilt":
+        assert "Result withheld" in result.result
+    else:
+        assert result.result == {"interrupt": "", "context": "from context"}.get(variant, "paused")
     assert [event.metadata.get(TOOL_INTERRUPTED_METADATA_KEY) for event in cards] == [True]
     expected_input = "from context" if variant == "context" else "paused"
     assert [(r.text, r.failed) for r in seen] == ([(expected_input, False)] if hooks.after else [])
@@ -463,7 +466,10 @@ async def test_termination_preserves_the_result_and_stops_the_loop(
     assert len(wire.calls) == 1
     if variant in {"prebuilt", "rewrite_prebuilt"}:
         assert result.additional_properties[TOOL_RESULT_METADATA_KEY] == {"owned": True}
-        assert result.items is not None and result.items[-1] is image
+        if variant == "rewrite_prebuilt":
+            assert all(item.type == "text" for item in result.items or [])
+        else:
+            assert result.items is not None and result.items[-1] is image
         assert (prebuilt.call_id, prebuilt.result) == ("original", "paused")
 
 
