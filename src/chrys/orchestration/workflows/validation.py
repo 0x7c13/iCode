@@ -611,8 +611,11 @@ async def _check_bindings(preview: WorkflowPreview, settings: Settings) -> None:
     agents, models = await asyncio.to_thread(_registries)
     admitted_settings, _model = admission_settings(settings, None, models)
     try:
-        admit_manifest(
+        await asyncio.to_thread(
+            admit_manifest,
             preview.manifest,
+            cwd=str(preview.workspace),
+            workflow=preview.source.route,
             agent_registry=agents,
             model_registry=models,
             settings=admitted_settings,

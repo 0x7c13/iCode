@@ -139,6 +139,8 @@ WORKFLOW_MESSAGE_IDS = frozenset(
         "tui.workflow.result",
         "tui.workflow.result_title",
         "tui.workflow.shadowed",
+        "tui.workflow.source.plugin",
+        "tui.workflow.plugin_bindings",
         "tui.workflow.source.builtin",
         "tui.workflow.source.global",
         "tui.workflow.source.workdir",

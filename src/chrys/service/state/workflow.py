@@ -67,6 +67,7 @@ class WorkflowSessionState:
     # Set when a run is admitted, so a discarded admission restores the previous value.
     # Kept raw so a surface a newer version recorded survives this one's saves; read it via ``surface``.
     last_surface: str | None = None
+    binding_digest: str = ""
 
     @property
     def surface(self) -> SessionSurface | None:
@@ -131,11 +132,13 @@ class WorkflowSessionState:
             mutations,
             decode_workflow_model(data.get("model")),
             _raw_surface(data.get("last_surface")),
+            _text(data.get("binding_digest", ""), "binding_digest", empty=True),
         )
 
     def encode(self) -> dict[str, Any]:
         result: dict[str, Any] = {
             "identity": asdict(self.identity),
+            **({"binding_digest": self.binding_digest} if self.binding_digest else {}),
             "workspace": {
                 "primary_cwd": self.workspace.primary_cwd,
                 "working_dirs": [asdict(directory) for directory in self.workspace.working_dirs],
