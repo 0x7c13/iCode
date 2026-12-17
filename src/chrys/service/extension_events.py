@@ -8,7 +8,7 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from chrys.extensions import HistoryChange, ModelReply, ModelRequest, ObservedCall, ObservedResult, UserInput
 from chrys.foundation.hosted_tools import normalize_hosted_tool_status
@@ -17,10 +17,11 @@ from chrys.foundation.models.invocations import current_invocation_origin
 from chrys.foundation.tool_execution_stamp import encode_json_like
 from chrys.foundation.tool_result_metadata import (
     TOOL_INTERRUPTED_METADATA_KEY,
+    TOOL_RESULT_FACTS_KEY,
     TOOL_RESULT_METADATA_KEY,
     process_exit_code_from_metadata,
+    read_tool_result_fact,
     shell_exit_code_from_metadata,
-    tool_output_flags,
     tool_result_metadata_failure_state,
     tool_result_metadata_is_rejected,
 )
@@ -75,6 +76,43 @@ def _text(result: Content | None) -> str:
     return _json(value) or "" if value is not None else ""
 
 
+def hosted_status(value: str | None) -> Literal["success", "failed", "interrupted", "unknown"]:
+    match normalize_hosted_tool_status(value).value:
+        case "completed":
+            return "success"
+        case "failed":
+            return "failed"
+        case "interrupted":
+            return "interrupted"
+        case _:
+            return "unknown"
+
+
+def _result_status(result: Content | None) -> str:
+    metadata = result.additional_properties.get(TOOL_RESULT_METADATA_KEY, {}) if result else {}
+    if result is None or metadata.get(TOOL_INTERRUPTED_METADATA_KEY):
+        return "interrupted"
+    if tool_result_metadata_is_rejected(metadata):
+        return "rejected"
+    if tool_result_metadata_failure_state(metadata) or result.exception:
+        return "failed"
+    return "success"
+
+
+def request_result_facts(item: Content) -> dict[str, Any]:
+    """Persisted facts of a stored tool result; anything not recorded stays unknown."""
+    props = item.additional_properties
+    facts: dict[str, Any] = {
+        "kind": read_tool_result_fact(props, "kind", str),
+        "target_binding_id": read_tool_result_fact(props, "target_binding_id", str),
+        "truncated": read_tool_result_fact(props, "truncated", bool),
+        "withheld": read_tool_result_fact(props, "withheld", bool),
+    }
+    if TOOL_RESULT_METADATA_KEY in props or TOOL_RESULT_FACTS_KEY in props:
+        facts["status"] = _result_status(item)
+    return facts
+
+
 class HostedProjection:
     """One provider-neutral pairing for observation and request replay."""
 
@@ -117,8 +155,9 @@ class _PendingCall:
 class ExtensionEvents:
     """One version chain per live conversation, serialized across parallel completions."""
 
-    def __init__(self, instances: dict[BoundRuntime, Any]) -> None:
+    def __init__(self, instances: dict[BoundRuntime, Any], *, managed_observers: dict[str, str] | None = None) -> None:
         self._instances = instances
+        self.managed_observers = managed_observers or {}
         self._lock = asyncio.Lock()
         self._budget = _STEP_SECONDS
         self._awaiting_reply = False
@@ -129,7 +168,7 @@ class ExtensionEvents:
         self._attempt: list[str] = []
         self._invalid: list[str] = []
 
-    async def _emit(self, kind: type[Observation], *, event_id: str | None = None, **fields: Any) -> str:
+    async def _emit(self, kind: type[Observation], /, *, event_id: str | None = None, **fields: Any) -> str:
         origin = current_invocation_origin.get()
         identity = event_id or new_analytics_id()
         if origin is None or origin.kind == "side_question":
@@ -206,6 +245,9 @@ class ExtensionEvents:
         return results
 
     async def restore(self, record: dict[str, Any]) -> None:
+        # The event cursor is shared. Never deliver a previous grant's pending events to a new observer.
+        if record.get("managed_observers", {}) != self.managed_observers:
+            record = {}
         self.history = extension_state.EventHistory.load(record)
         if not is_valid_analytics_id(record.get("version")):
             await self.change("rebuild", reset=True)
@@ -336,15 +378,12 @@ class ExtensionEvents:
             fallback=fallback.text if fallback else None,
         )
         for call, view in hosted.results.values():
-            status = normalize_hosted_tool_status(view.status).value
             await self._emit(
                 ObservedResult,
                 call=call,
                 executed_arguments=None,
                 text=view.result_text,
-                status={"completed": "success", "failed": "failed", "interrupted": "interrupted"}.get(
-                    status, "unknown"
-                ),
+                status=hosted_status(view.status),
                 exit_code=view.metadata.get("exit_code"),
             )
 
@@ -383,15 +422,12 @@ class ExtensionEvents:
     async def completed(self, call: Content, result: Content | None) -> None:
         pending = self._pending.pop(id(call), None)
         metadata = result.additional_properties.get(TOOL_RESULT_METADATA_KEY, {}) if result else {}
-        if result is None or metadata.get(TOOL_INTERRUPTED_METADATA_KEY):
-            status = "interrupted"
-        elif tool_result_metadata_is_rejected(metadata):
-            status = "rejected"
-        elif tool_result_metadata_failure_state(metadata) or result.exception:
-            status = "failed"
-        else:
-            status = "success"
-        flags = tool_output_flags.get() or set()
+        status = _result_status(result)
+        properties = result.additional_properties if result else {}
+        truncated = read_tool_result_fact(properties, "truncated", bool) is True
+        withheld = read_tool_result_fact(properties, "withheld", bool) is True
+        kind = read_tool_result_fact(properties, "kind", str)
+        target = read_tool_result_fact(properties, "target_binding_id", str)
         code = process_exit_code_from_metadata(metadata)
         await self._emit(
             ObservedResult,
@@ -399,7 +435,9 @@ class ExtensionEvents:
             executed_arguments=pending.executed_arguments if pending else None,
             text=_text(result),
             status=status,
-            truncated="truncated" in flags,
-            withheld="withheld" in flags,
+            truncated=truncated,
+            withheld=withheld,
             exit_code=code if code is not None else shell_exit_code_from_metadata(metadata),
+            kind=kind,
+            target_binding_id=target,
         )
