@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 from collections.abc import Mapping
@@ -14,6 +15,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from chrys.app.cli.run import _apply_active_model_selection
 from chrys.foundation.config.settings import (
     Settings,
 )
@@ -24,9 +26,12 @@ from chrys.foundation.events.types import (
     SessionRestore,
     SettingsReload,
 )
+from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.platform import get_platform
 from chrys.orchestration.engine.assembly import assemble_agent_engine
+from chrys.orchestration.engine.build import builder
 from chrys.orchestration.engine.workspaces import MembershipWrite, WorkspacePlan
+from chrys.service.plugins.plan import apply_plan, plan_install, plan_uninstall
 from chrys.service.profiles.agents.schema import (
     AgentProfile,
     ModelConfig,
@@ -43,7 +48,8 @@ from tests.orchestration.engine._recovery_helpers import (
     stub_engine_lifecycle,
 )
 from tests.support.loaded_agents import install_loaded_agent
-from tests.support.workspace_engine import stub_workspace_start
+from tests.support.rollback_spec import PROFILE
+from tests.support.workspace_engine import freeze_workspace_settings, mock_workspace_runtime, stub_workspace_start
 
 
 @pytest.fixture(autouse=True)
@@ -117,6 +123,69 @@ async def test_tui_session_restore_runs_the_saved_model_as_the_sessions_own_with
     # The default new sessions start on did not move: no process pointer or saved settings write.
     assert "CHRYS_MODEL_PROFILE" not in os.environ
     assert settings_path.read_bytes() == original_settings
+
+
+@pytest.mark.parametrize("case", ["same-source", "changed-source", "legacy-route", "reselected"])
+async def test_managed_model_restore_requires_the_selected_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_engine, case: str
+) -> None:
+    directory = get_platform().config_dir
+    route = "acme/review-kit:model/review"
+
+    def install(source: str) -> None:
+        package = tmp_path / source
+        package.mkdir(exist_ok=True)
+        (package / "icode.plugin.yaml").write_text(
+            "plugin_api: 1\nid: acme/review-kit\nversion: 1.0.0\ncomponents:\n  model/review: {path: review.yaml}\n",
+            encoding="utf-8",
+        )
+        (package / "review.yaml").write_text(
+            f"name: Review\nprovider: mock\nmodel_id: review\nbase_url: https://{source}.example.org/v1\n",
+            encoding="utf-8",
+        )
+        plan, fetched = plan_install(directory, str(package), scope="user")
+        apply_plan(directory, plan, fetched_source=fetched, confirm_digest=plan.plan_digest)
+
+    def replace_source() -> None:
+        plan = plan_uninstall(directory, "acme/review-kit", scope="user")
+        apply_plan(directory, plan, confirm_digest=plan.plan_digest)
+        install("first" if case == "same-source" else "second")
+
+    loaded, agents, models = mock_workspace_runtime(monkeypatch)
+    await asyncio.to_thread(install, "first")
+    selection, _ = await asyncio.to_thread(_apply_active_model_selection, loaded, route, tmp_path)
+    store = JsonFileStateStore(tmp_path / "sessions")
+    await _seed_restorable_session(
+        store,
+        agent_profile=PROFILE.name,
+        primary_cwd=str(tmp_path),
+        model_profile_id=route if case == "legacy-route" else selection.settings.model_profile,
+    )
+    await asyncio.to_thread(replace_source)
+    if case == "reselected":
+        loaded, models = await asyncio.to_thread(_apply_active_model_selection, loaded, route, tmp_path)
+        freeze_workspace_settings(monkeypatch, loaded)
+    engine = agent_engine(
+        EventBus(),
+        loaded_settings=loaded,
+        agent_registry=agents,
+        model_registry=models,
+        state_store=store,
+        surface=SessionSurface.TUI,
+    )
+    await engine.prepare()
+    request = SessionRestore(session_id="restore_me", apply_saved_model=case != "reselected")
+    await engine.on_session_restore(request)
+    assert request.result is not None
+    if case in ("changed-source", "legacy-route"):
+        assert request.result.error and "managed model is unavailable" in request.result.error.message
+        builder.create_client.assert_not_awaited()
+    else:
+        assert request.result.error is None
+        model = engine.current.manifest.active_profile
+        expected = "first" if case == "same-source" else "second"
+        assert model.name == route and model.base_url == f"https://{expected}.example.org/v1"
+        assert engine.current.require_loaded().plugin_admission.digest
 
 
 def test_saved_model_restore_clears_the_previous_sessions_pin() -> None:

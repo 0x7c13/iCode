@@ -1472,6 +1472,16 @@ class SessionLifecycle:
         registry = self._model_registry
         if meta is None or not meta.model_profile_id or registry is None:
             return current
+        # Managed model selectors are resolved by the incoming build, never by the outgoing registry.
+        if ":model/" in meta.model_profile_id and self._session.surface in (SessionSurface.CLI, SessionSurface.TUI):
+            if profile.model.profile_id or meta.model_profile_id.startswith("chat:"):
+                return current
+            return {
+                **current,
+                "model_profile": meta.model_profile_id,
+                "model_profile_override": "",
+                "model_profile_override_sub_agents": False,
+            }
         saved = registry.get(meta.model_profile_id)
         if saved is None or not is_model_profile_selectable(saved):
             return current
@@ -2123,6 +2133,23 @@ class SessionLifecycle:
         else:
             transition_complete()
 
+    def rollback_agent_cwd(self, saved_cwd: str) -> str:
+        """Rollback keeps a selected workspace, otherwise it reopens the snapshot's folder."""
+        return self._workspace_cwd() if self._session.workspace_id else saved_cwd or self._workspace_cwd()
+
+    async def resolve_managed_restore_agent(self, name: str, saved_id: str, cwd: str) -> AgentProfile | None:
+        """Resolve a selected root in the incoming workspace without altering the live registry."""
+        from chrys.service.plugins.runtime import discover_profiles
+
+        if self._agent_registry is None or self._session.surface not in (SessionSurface.CLI, SessionSurface.TUI):
+            return None
+        registry = copy.copy(self._agent_registry)
+        await run_abandonable("icode-plugin-restore", discover_profiles, cwd, registry, None)
+        agent = registry.managed.get(name)
+        if agent is None or agent.sub_agent_only or (saved_id and agent.id != saved_id):
+            return None
+        return agent
+
     async def on_session_restore(self, event: SessionRestore, *, for_rollback: bool = False) -> None:
         """Handle session restore by loading saved state and rebuilding the agent."""
         if event.session_id is None:
@@ -2387,15 +2414,23 @@ class SessionLifecycle:
             profile_switch: tuple[str, str] | None = None
             profile_resolution_warning: Warning | None = None
             if profile_selector and self._agent_registry:
-                if event.profile_name:
-                    resolved = self._agent_registry.resolve_selector(event.profile_name)
+                registry = self._agent_registry
+                if ":agent/" in profile_name:
+                    cwd = opened_cwd or requested_cwd or (early_workspace.primary_cwd if early_workspace else saved_cwd)
+                    if for_rollback:
+                        cwd = self.rollback_agent_cwd(saved_cwd)
+                    resolved = await self.resolve_managed_restore_agent(
+                        profile_name, "" if event.profile_name else saved_profile_id, cwd
+                    )
+                elif event.profile_name:
+                    resolved = registry.resolve_selector(event.profile_name)
                 elif saved_profile_id:
-                    resolved = self._agent_registry.get_by_id(
+                    resolved = registry.get_by_id(
                         saved_profile_id,
                         disambiguating_name=profile_name,
                     )
                 else:
-                    resolved = self._agent_registry.get(profile_name)
+                    resolved = registry.get(profile_name)
                 if resolved is not None:
                     profile = resolved
                     profile_name = resolved.name
@@ -2412,21 +2447,19 @@ class SessionLifecycle:
                             profile_switch = (from_display, to_display)
                 else:
                     saved_profile_name = profile_name
-                    if event.profile_name:
+                    if event.profile_name or ":agent/" in profile_name:
                         logger.warning(
                             "Requested agent profile '%s' could not be resolved; stopping session restore",
-                            event.profile_name,
+                            profile_name,
                         )
                         await reject_restore(
                             Error(
                                 code="requested_agent_profile_unresolved",
                                 message=(
-                                    f"Requested agent profile '{event.profile_name}' could not be resolved; "
+                                    f"Requested agent profile '{profile_name}' could not be resolved; "
                                     "session restore was stopped."
                                 ),
-                                display_message=_RESTORE_REQUESTED_AGENT_PROFILE_UNRESOLVED.bind(
-                                    profile=event.profile_name
-                                ),
+                                display_message=_RESTORE_REQUESTED_AGENT_PROFILE_UNRESOLVED.bind(profile=profile_name),
                                 session_id=event.session_id,
                             )
                         )
