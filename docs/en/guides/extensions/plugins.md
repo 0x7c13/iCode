@@ -1,6 +1,6 @@
 # Plugins and bundles
 
-A plugin lets your team share skills, shortcuts, agents, models and MCP servers globally or enable them for a single project. For example, you can put your code review guidelines in a skill and add a shortcut that summarizes review findings.
+A plugin lets your team share skills, shortcuts, agents, models, MCP servers, Python extensions and script Hooks globally or enable them for a single project. For example, you can put your code review guidelines in a skill and add a shortcut that summarizes review findings.
 
 Declare the components in `icode.plugin.yaml`. Run `icode plugin pack` to package the manifest and files into a reproducible **bundle** (`.icode-plugin.zip`). You can install a plugin from a local directory, a local ZIP file, an HTTPS ZIP URL or a Git repository.
 
@@ -102,6 +102,57 @@ icode run --agent acme/review-kit:agent/reviewer "Review the current changes"
 - Agent bindings can include `sub_agents: [{ref: agent/helper}]` and `model: {ref: model/review}`. A remote model needs an explicit HTTPS endpoint (HTTP is allowed on loopback) and an `api_key: {input: token}` binding on its model component. Use a separate secret per service. To reuse a native model, declare an input with `type: host_ref, kind: model`, bind it to an object from `model_refs` and use `model: {input: review_model}`. A separately enabled model can be selected with `--model acme/review-kit:model/review`.
 - In the TUI, picking a managed model with `$` changes only the current session. Reloading never automatically picks a plugin model to replace a missing default.
 - When restoring a saved model selection, iCode checks the plugin source. If the source changed or the session has no source record, choose a model again with `--model`. If a snapshot’s managed agent is unavailable in the target folder, rollback stops before changing the session or working files.
+
+## Attach a Python extension to Code
+
+Only authorize packages you trust. Python runs in the iCode process and can execute code on import. Installation and preview read declarations. When building the selected agent, iCode verifies authorization and package contents before import, then checks the actual registrations against the manifest. Restart iCode to change the version of a package already imported.
+
+Save this manifest as `check-kit/icode.plugin.yaml`.
+
+```yaml
+plugin_api: 1
+id: acme/check-kit
+version: 1.0.0
+settings:
+  strict: {type: boolean, default: false}
+components:
+  extension/checks:
+    path: checks
+    runtime: host
+    settings: [strict]
+    exports: {tools: [check_mode]}
+```
+
+`check-kit/checks/__init__.py`
+
+```python
+from chrys.extensions import Extension, ToolContext
+
+extension = Extension()
+
+
+@extension.tool
+async def check_mode(ctx: ToolContext) -> str:
+    """Report the configured review mode."""
+    return "strict" if ctx.settings["strict"] else "standard"
+```
+
+```sh
+icode plugin install ./check-kit --scope workdir --inactive
+icode plugin configure acme/check-kit --scope workdir --consumer Code --attach extensions=extension/checks
+icode plugin configure acme/check-kit --scope workdir --set strict=true
+```
+
+- An agent in the same package can declare `extensions: [{ref: extension/checks}]`. A shortcut can require existing tools with `uses: [{ref: extension/checks, tools: [check_mode]}]`. Sending and retrying both check the selected agent. A shortcut never attaches a missing tool.
+- List registrations in `exports` under `tools`, `contexts`, `before_tool_hooks`, `after_tool_hooks` and `observers`. Use decorator names for observers. Add `exports.runtime: build` for a runtime factory. Declare `uses_model: true` on the component to request access to the active model through `ctx.model`.
+- `ctx.settings` and `ctx.inputs` provide read-only values for declared settings and absolute paths. Use `ctx.binding_id` to distinguish bindings and `data_format` to separate storage formats. Disabling or upgrading preserves extension data directories. The binding ID stays stable when settings change. Managed extension tools follow their approval declarations and the host policy. A matching rule can require approval, but a same-name exemption does not apply.
+- Check `"vision" in ctx.model_capabilities` before sending an image. Use `ToolOutput(text="...", images=(ImageData(data, "image/png"),))` for PNG, JPEG or WebP. Review hooks receive text and an image count. An empty string override withholds text and images together. Check whether an action took effect before retrying.
+
+## Package a script Hook
+
+Declare `hook/format: {path: hooks/format.yaml, entry: format}` in `components`. In the native Hook file, set `run: {type: script, path: format.py}` on the entry with ID `format`. Put the script at `hooks/format.py`. For the same event and phase, hooks in a package follow declaration order regardless of the order of `--select` options. Hooks default to off. Select one with `--select hook/format`. Blocking and nonblocking execution are supported. Detached processes and durable delivery are unavailable.
+
+Under the component ID in `bindings`, configure `interpreter: {input: python}`, `args` and `env`. Declare the interpreter as an `interpreter` input. Bind credentials through `secret` references in `env`. Python scripts default to the current iCode interpreter. Dependencies must already be installed. Update and authorize the plugin after changing the script.
 
 ## Package roots and limits
 

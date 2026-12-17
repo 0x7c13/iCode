@@ -1,0 +1,196 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Exercise the bundle lifecycle through the same loaders used to build chat profiles."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from chrys.extensions import Extension, ImageData, ToolContext, ToolOutput, TurnContext
+from chrys.foundation.config.settings import Settings
+from chrys.foundation.models.invocations import InvocationOrigin
+from chrys.foundation.models.session_env import SessionEnvironment
+from chrys.foundation.platform import get_platform
+from chrys.foundation.tool_call_context import get_tool_context
+from chrys.service.extension_runtime import current_extension_scope
+from chrys.service.plugins.bindings import BindingEdit
+from chrys.service.plugins.managed_extensions import prepare_extensions, prepared_extension
+from chrys.service.plugins.plan import apply_plan, plan_configure, plan_disable, plan_install
+from chrys.service.plugins.resolver import resolve_effective_view, verify_managed_admission
+from chrys.service.plugins.runtime import read_catalog
+from chrys.service.profiles.agents.schema import ToolsConfig
+from chrys.service.tools.packs import ToolBuild, assemble_extensions
+
+_MANIFEST = """\
+plugin_api: 1
+id: acme/check
+version: 1.0.0
+settings:
+  strict: {type: boolean, default: true}
+  internal: {type: string, default: private}
+components:
+  shortcut/check: {path: check.md, uses: [{ref: extension/checks, tools: [lint_check]}]}
+  extension/checks:
+    path: checks
+    runtime: host
+    settings: [strict]
+    exports: {tools: [lint_check], observers: [on_user_input]}
+"""
+_MODULE = '''\
+from chrys.extensions import Extension, ToolContext
+from .helper import label
+
+extension = Extension()
+
+@extension.tool
+async def lint_check(ctx:ToolContext) -> str:
+    """Check this project."""
+    return label if ctx.settings["strict"] else "off"
+
+@extension.on_user_input
+async def before(event):
+    pass
+'''
+
+
+def _install(tmp_path: Path, *, module: str = _MODULE) -> Path:
+    package = tmp_path / "package"
+    (package / "checks").mkdir(parents=True)
+    (package / "icode.plugin.yaml").write_text(_MANIFEST, encoding="utf-8")
+    (package / "check.md").write_text("Use lint_check.", encoding="utf-8")
+    (package / "checks/__init__.py").write_text(module, encoding="utf-8")
+    (package / "checks/helper.py").write_text('label="checked"', encoding="utf-8")
+    directory = get_platform().config_dir
+    plan, source = plan_install(directory, str(package), scope="user")
+    apply_plan(directory, plan, fetched_source=source, confirm_digest=plan.plan_digest)
+    edit = BindingEdit(consumer="Code", attach=("extensions=extension/checks",))
+    attach = plan_configure(directory, "acme/check", scope="user", bindings=edit)
+    apply_plan(directory, attach, confirm_digest=attach.plan_digest)
+    return directory
+
+
+def test_required_extension_with_tool_hooks_is_mandatory_even_on_an_optional_edge() -> None:
+    from chrys.service.plugins.bindings import Choices, compile_bindings
+    from chrys.service.plugins.manifest import parse_package_manifest
+
+    manifest = parse_package_manifest(
+        {
+            "icode.plugin.yaml": b"""plugin_api: 1
+id: acme/check
+version: 1.0.0
+components:
+  agent/check: {path: check.yaml, requires: [extension/review]}
+  extension/review: {path: review.py, runtime: host, exports: {after_tool_hooks: [review]}}
+bindings:
+  agent/check:
+    extensions: [{ref: extension/review, optional: true}]
+""",
+            "check.yaml": b"name: Check\ninstructions: Check the result.\n",
+            "review.py": b"pass",
+        }
+    )
+    graph = compile_bindings(manifest, "local", ("agent/check",), {}, Choices(), Choices())
+    (review,) = [node for node in graph["nodes"] if node["component"] == "extension/review"]
+    assert not review["optional"]
+
+
+async def test_managed_extension_and_shortcut(tmp_path: Path) -> None:
+    directory = _install(tmp_path)
+    catalog = read_catalog(tmp_path)
+    entries = catalog.extensions["chat:Code"]
+    (item,) = entries
+    (shortcut,) = resolve_effective_view(directory, primary_cwd=str(tmp_path), kind="shortcut").shortcuts
+    assert not verify_managed_admission(directory, str(tmp_path), skill_pins=None, shortcut_pin=shortcut.pin)
+    await prepare_extensions(entries, str(tmp_path))
+    build = ToolBuild(ToolsConfig(), "Code", SessionEnvironment(str(tmp_path), get_platform()), Settings(), vision=True)
+    parts = await assemble_extensions(build, [], taken=[], managed=entries)
+    assert verify_managed_admission(
+        directory, str(tmp_path), skill_pins=None, shortcut_pin=shortcut.pin, extensions=parts.details
+    )
+    assert parts.details[item.id].observers == ["on_user_input"]
+    assert get_tool_context(parts.tools[0]) == {"plugin_binding": item.binding}
+    context = parts.runtimes[0].context
+    assert context.settings == {"strict": True}
+    assert context.binding_id == item.binding and context.data_format == "1"
+    assert context.model_capabilities == {"vision"} and not context._uses_model
+    assert context.data_dir.name == item.partition
+    module = prepared_extension(item)
+    assert isinstance(module, Extension)
+    scope = parts.new_scope(list(parts.tools))
+    await scope.activate(InvocationOrigin("turn", "s1", "turn-1", None))
+    try:
+        with current_extension_scope.set(scope):
+            assert await parts.tools[0].invoke(arguments={}, skip_parsing=True) == "checked"
+    finally:
+        await scope.aclose()
+    assert read_catalog(tmp_path).extensions == catalog.extensions
+    with pytest.raises(ValueError, match="already in use"):
+        await assemble_extensions(build, [], taken=["lint_check"], managed=entries)
+    with pytest.raises(ValueError, match="Restart"):
+        await prepare_extensions([replace(item, revision="another")], str(tmp_path))
+
+
+def test_binding_identity_survives_settings_changes_but_grant_does_not(tmp_path: Path) -> None:
+    directory = _install(tmp_path)
+    (before,) = read_catalog(tmp_path).extensions["chat:Code"]
+    plan = plan_configure(directory, "acme/check", scope="user", set_values={"strict": False})
+    apply_plan(directory, plan, confirm_digest=plan.plan_digest)
+    (after,) = read_catalog(tmp_path).extensions["chat:Code"]
+    assert after.binding == before.binding
+    assert after.authorization != before.authorization
+    assert after.settings == {"strict": False}
+
+
+async def test_revocation_before_first_import(tmp_path: Path) -> None:
+    directory = _install(tmp_path)
+    entries = read_catalog(tmp_path).extensions["chat:Code"]
+    plan = plan_disable(directory, "acme/check", scope="user")
+    apply_plan(directory, plan, confirm_digest=plan.plan_digest)
+    with pytest.raises(ValueError, match="authorization changed"):
+        await prepare_extensions(entries, str(tmp_path))
+
+
+async def test_declared_exports_checked_before_callbacks(tmp_path: Path) -> None:
+    _install(tmp_path, module=_MODULE.replace("lint_check", "other_tool"))
+    entries = read_catalog(tmp_path).extensions["chat:Code"]
+    await prepare_extensions(entries, str(tmp_path))
+    problem = prepared_extension(entries[0])
+    assert isinstance(problem, str) and "exports.tools" in problem
+
+
+@pytest.mark.parametrize("cls", [ToolContext, TurnContext])
+def test_read_only_settings(tmp_path: Path, cls: type[ToolContext]) -> None:
+    settings = {"data": [{"active": True}]}
+    ctx = cls.for_testing(tmp_path, settings=settings, binding_id="example")
+    settings["data"][0]["active"] = False
+    assert ctx.settings["data"] == ({"active": True},)
+    with pytest.raises(TypeError):
+        ctx.settings["data"][0]["active"] = False
+
+
+async def test_bound_tool_returns_validated_image(tmp_path: Path) -> None:
+    from base64 import b64encode
+    from io import BytesIO
+
+    from PIL import Image
+
+    from chrys.service.extensions import bind_extension
+
+    data = BytesIO()
+    Image.new("RGB", (4, 3)).save(data, format="PNG")
+    extension = Extension()
+
+    @extension.tool
+    async def capture() -> ToolOutput:
+        """Capture one image."""
+        return ToolOutput(images=(ImageData(data.getvalue(), "image/png"),))
+
+    build = ToolBuild(ToolsConfig(), "Code", SessionEnvironment(str(tmp_path), get_platform()), Settings())
+    (tool,) = bind_extension("capture", extension, build).tools
+    (image,) = await tool.invoke(arguments={}, skip_parsing=True)
+    assert image.media_type == "image/png"
+    assert image.uri == f"data:image/png;base64,{b64encode(data.getvalue()).decode()}"
+    assert image.additional_properties["width"] == 4
