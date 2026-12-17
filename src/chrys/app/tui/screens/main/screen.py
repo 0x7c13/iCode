@@ -484,6 +484,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 debug=self._debug,
                 notification_service=self._notification_service,
                 settings_coordinator=self._settings_coordinator,
+                pick_model=lambda profile_id: self._input_flow.pick_model(profile_id=profile_id),
                 user_picked=self._on_user_picked_agent_or_model,
             ),
             profile_descriptions=self._runtime_info,

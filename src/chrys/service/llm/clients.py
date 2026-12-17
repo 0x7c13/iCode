@@ -306,6 +306,11 @@ def _build_profile_http_client(
         "timeout": timeout,
         "follow_redirects": follow_redirects,
     }
+    from chrys.service.profiles.models.schema import BoundModelProfile
+
+    if isinstance(profile, BoundModelProfile):
+        kwargs.update(trust_env=False, follow_redirects=False)
+        raw_http_log_path = None
     if profile.bypass_proxy:
         kwargs["mounts"] = dict(BYPASS_PROXY_MOUNTS)
     if enable_hooks:
@@ -327,6 +332,25 @@ def _build_profile_http_client(
             )
             for event in ("request", "response"):
                 event_hooks[event] = [*event_hooks[event], *raw_hooks.get(event, ())]
+        if isinstance(profile, BoundModelProfile):
+            import httpx
+
+            target = httpx.URL(profile.base_url)
+
+            async def check_target(request: httpx.Request) -> None:
+                url = request.url
+                if (url.scheme, url.host, url.port) != (target.scheme, target.host, target.port) or not (
+                    url.path == target.path or url.path.startswith(target.path.rstrip("/") + "/")
+                ):
+                    raise ValueError("Managed model request left its approved endpoint.")
+                for key in (
+                    "openai-organization",
+                    "openai-project",
+                    "x-api-key" if profile.provider != "anthropic" else "authorization",
+                ):
+                    request.headers.pop(key, None)
+
+            event_hooks["request"].insert(0, check_target)
         kwargs["event_hooks"] = event_hooks
     if auth is not None:
         kwargs["auth"] = auth
@@ -458,7 +482,13 @@ async def create_client(
         A chat client stack compatible with Chrys' kernel runtime; closing it
         (``aclose``) closes the provider SDK client and its HTTP pool.
     """
+    from chrys.foundation.util.chrys_headers import RequestRole
     from chrys.service.llm.observer import exchange_connection_facts
+    from chrys.service.profiles.models.schema import BoundModelProfile
+
+    managed = isinstance(profile, BoundModelProfile)
+    if managed and (not profile.authorization or request_role not in (RequestRole.MAIN_AGENT, RequestRole.SUB_AGENT)):
+        raise ValueError("This client requires an authorized plugin model binding.")
 
     provider = profile.provider
     # Tool-loop knobs for ToolLoopLayer. Intentional headroom on iterations:
@@ -478,7 +508,15 @@ async def create_client(
     # Hundreds to thousands of modules, which the first client of a run imports.
     await import_off_loop(*_SDK_MODULES[spec.sdk])
 
-    api_key = _resolve_profile_api_key(profile)
+    if isinstance(profile, BoundModelProfile):
+        from chrys.service.plugins.runtime import credential_snapshot
+
+        env, stamp = credential_snapshot((profile.key_env,))
+        api_key = env.get(profile.key_env) or ""
+        if not api_key or profile.authorization != stamp:
+            raise ValueError("Managed model credential missing or changed. Reload the agent.")
+    else:
+        api_key = _resolve_profile_api_key(profile)
     headers = _build_default_headers(
         session_id,
         profile,
@@ -486,7 +524,7 @@ async def create_client(
         sdk_user_agent=_provider_sdk_user_agent(provider),
     )
     _validate_wire_charset(profile, api_key=api_key, headers=headers)
-    auth = await _command_credential_auth(profile, api_key=api_key, headers=headers)
+    auth = None if managed else await _command_credential_auth(profile, api_key=api_key, headers=headers)
 
     import httpx
 
@@ -501,7 +539,7 @@ async def create_client(
     http_client = _build_profile_http_client(
         profile,
         timeout,
-        raw_http_log_path=resolve_raw_http_log_path(session_id, session_dir),
+        raw_http_log_path=None if managed else resolve_raw_http_log_path(session_id, session_dir),
         session_id=session_id,
         auth=auth,
     )

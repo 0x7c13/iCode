@@ -79,6 +79,7 @@ from chrys.service.approval.policy import ApprovalMode
 from chrys.service.profiles.agents.registry import resolve_launch_profile
 from chrys.service.profiles.models.resolver import (
     active_model_profile_fields,
+    is_private_model,
     model_for_agent,
     resolve_for_agent,
     resolve_selectable_profile,
@@ -878,7 +879,9 @@ class RuntimeControls:
                             and not selected.model.profile_id
                             and resolve_selectable_profile(profiles.models, previous_model.id) is not None
                         )
-                        if not is_model_profile_selectable(resolved) and not cleared_default:
+                        # Private plugin models are resolved on the build-local registry.
+                        private_model = is_private_model(selected.model.profile_id)
+                        if not private_model and not is_model_profile_selectable(resolved) and not cleared_default:
                             raise ConfigValueError(_RELOAD_UNAVAILABLE.bind(model=previous_model.name))
                     profile_for_restart = selected
                 elif profile_for_restart is not None and self._agent_registry is not None:
@@ -1040,11 +1043,19 @@ class RuntimeControls:
         report: list[MessageRef] = []
         models = self._model_registry
         bound = profile.model.profile_id
-        if bound and active is not None and models is not None and models.get(bound) is None:
+        if (
+            bound
+            and not is_private_model(bound)
+            and active is not None
+            and models is not None
+            and models.get(bound) is None
+        ):
             report.append(_MISSING_BOUND_MODEL.bind(agent=profile.name, missing=bound, actual=active.id))
         for ref in profile.sub_agents.agents:
             tool = ref.tool_name or ref.profile
             child = self._agent_registry.get(ref.profile) if self._agent_registry is not None else None
+            if ":agent/" in ref.profile and tool in manifest.runtime_details.sub_agent_tools:
+                continue
             if child is None or tool not in manifest.runtime_details.sub_agent_tools:
                 report.append(_UNAVAILABLE_CHILD.bind(parent=profile.name, child=ref.profile, tool=tool))
             elif (
@@ -1105,7 +1116,9 @@ class RuntimeControls:
             replacement = next(
                 (
                     p
-                    for p in sorted(profiles.models.list_profiles(), key=lambda p: (p.name.casefold(), p.id))
+                    for p in sorted(
+                        profiles.models.list_profiles(include_managed=False), key=lambda p: (p.name.casefold(), p.id)
+                    )
                     if is_model_profile_selectable(p)
                 ),
                 None,

@@ -280,6 +280,11 @@ def resolve_selection_for_agent(
     return _resolve_active_selection(registry, settings)
 
 
+def is_private_model(profile_id: str) -> bool:
+    """Consumer-scoped models exist only in the build's registry."""
+    return profile_id.startswith("chat:") and ":model/" in profile_id
+
+
 def model_for_agent(
     registry: ModelProfileRegistry | None,
     settings: Settings,
@@ -296,6 +301,8 @@ def model_for_agent(
     session takes effect on that agent only where this returns it. What a
     session runs now is the runtime's word, not this: no build is made.
     """
+    if not settings.model_profile_override and is_private_model(agent_profile.model.profile_id):
+        return agent_profile.model.profile_id
     if session_model is not None:
         settings = replace(settings, model_profile=session_model)
     return resolve_selection_for_agent(registry, settings, agent_profile).profile.id
