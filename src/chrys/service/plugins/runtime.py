@@ -9,7 +9,7 @@ from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from chrys.foundation import guard
 from chrys.foundation.models.plugins import canonical_sha256, path_safe_key
@@ -18,6 +18,7 @@ from chrys.foundation.trajectory.fingerprint import fingerprint_json
 from chrys.foundation.trajectory.keys import load_or_create_fingerprint_key
 from chrys.service.plugins.bindings import consumer_name, model_target
 from chrys.service.plugins.errors import PluginError
+from chrys.service.plugins.managed_extensions import ManagedExtension
 from chrys.service.plugins.resolver import ResolvedPluginView, resolve_scope_view
 from chrys.service.plugins.state import load_state
 from chrys.service.profiles.agents.loader import parse_agent_mapping, parse_mcp_server
@@ -77,6 +78,8 @@ class Catalog:
     models: dict[str, ModelProfile] = field(default_factory=dict)
     private_agents: dict[str, AgentProfile] = field(default_factory=dict)
     private_models: dict[str, ModelProfile] = field(default_factory=dict)
+    extensions: dict[str, list[ManagedExtension]] = field(default_factory=dict)
+    hooks: list[tuple[dict[str, Any], Path, str]] = field(default_factory=list)
     servers: dict[str, list[BoundMCPServer]] = field(default_factory=dict)
     identities: dict[str, list[str]] = field(default_factory=dict)
     blocked: set[str] = field(default_factory=set)
@@ -92,12 +95,14 @@ class Catalog:
     def admission(self, selection: Selection) -> Admission:
         names = [consumer_name(selection.agent), *(consumer_name(selection.agent, c) for c in selection.children)]
         names.extend(selection.models)
+        names.append("*")
         if self.blocked.intersection(names):
             raise ValueError("Managed plugin authorization is no longer valid. Re-enable the plugin and reload.")
         pins = [pin for name in names for pin in self.identities.get(name, ())]
         env = {
             ref["env"] for name in names for server in self.servers.get(name, ()) for ref in server.credentials.values()
         }
+        env.update(value["env"] for node, _, _ in self.hooks for value in node["env"].values() if "env" in value)
         for mid in selection.models:
             model = self.models.get(mid) or self.private_models.get(mid)
             if isinstance(model, BoundModelProfile) and model.key_env:
@@ -113,6 +118,8 @@ def catalog_from_view(view: ResolvedPluginView) -> Catalog:
         if not act or item.status in ("inactive", "masked"):
             continue
         if item.status != "active":
+            if any(r.startswith("hook/") for r in act.selected_roots):
+                catalog.blocked.add("*")
             catalog.blocked.update(item.inherited_consumers)
             catalog.blocked.update(r["consumer"] for r in act.choices.mounts.values())
             catalog.blocked.update(consumer_name(f"{item.plugin_id}:{root}") for root in act.selected_roots)
@@ -160,6 +167,30 @@ def catalog_from_view(view: ResolvedPluginView) -> Catalog:
                     key_env=node.get("api_key", {}).get("env", ""),
                 )
                 (catalog.models if root else catalog.private_models)[mid] = model
+            elif comp.kind == "extension":
+                catalog.extensions.setdefault(consumer, []).append(
+                    ManagedExtension(
+                        plugin_id=item.plugin_id,
+                        origin=grant.origin,
+                        revision=grant.revision,
+                        tree=grant.tree_sha256,
+                        component=cid,
+                        path=comp.path,
+                        binding=identity,
+                        partition=path_safe_key(
+                            [view.execution_scope, item.installation.data_domain, cid, comp.data_format]
+                        ),
+                        data_format=comp.data_format,
+                        settings={k: item.effective_settings[k] for k in comp.settings if k in item.effective_settings},
+                        inputs={k: item.bindings["pins"][k]["path"] for k in comp.inputs if k in item.bindings["pins"]},
+                        exports=node["exports"],
+                        optional=node["optional"],
+                        uses_model=node["uses_model"],
+                    )
+                )
+            elif comp.kind == "hook":
+                scope = "workdir" if item.auth_scope == view.workdir_scope_key else "user"
+                catalog.hooks.append(({**node["hook"], "scope": scope}, item.payload_dir, grant.grant_id))
             elif comp.kind == "mcp":
                 data = dict(node["server"])
                 refs = data.pop("env", {}) if data["transport"] == "stdio" else data.pop("headers", {})
@@ -253,6 +284,9 @@ def prepare_profiles(
             if not selected_model or any(v != reference[k] for k, v in model_target(selected_model).items()):
                 raise ValueError("Reload the native model before using this binding.")
         servers = catalog.servers.get(consumer, ())
+        if ext := catalog.extensions.get(consumer):
+            base = agent if isinstance(agent, BoundAgentProfile) else BoundAgentProfile(**vars(agent), binding="")
+            agent = replace(base, managed_extensions=tuple(ext))
         if not servers:
             return agent
         mounted = [

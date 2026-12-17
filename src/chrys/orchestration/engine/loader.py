@@ -537,6 +537,7 @@ class AgentLoader:
                 self._mcp_cache.begin_refresh()
             owner = self._permits.capture_control_token()
             completed = await self.build(profile, staged)
+            hook_manager = completed.staged.hook_manager
             announce = operation == "workspace_change" and (
                 self._session.workspace_id is not None or staged.workspace_plan.workspace_id is not None
             )
@@ -869,6 +870,7 @@ class AgentLoader:
                 staged,
                 preserved_history=preserved_state,
             )
+            staged_hook_manager = completed.staged.hook_manager
             if old_ask_user_evidence is not None:
                 # Populate the candidate's already-wired registry in place before install
                 # so the new ApprovalMiddleware and AskUserMiddleware keep the same instance.

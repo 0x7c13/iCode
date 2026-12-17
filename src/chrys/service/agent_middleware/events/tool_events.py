@@ -50,7 +50,6 @@ from chrys.service.agent_middleware.events.hook_dispatch import (
     apply_after_tool_extensions,
     apply_before_tool_hooks,
     final_tool_args,
-    finish_result_hooks,
     fire_after_tool_hooks,
     get_call_id,
     get_provider_call_id,
@@ -86,6 +85,7 @@ from chrys.service.mutations.pipeline import (
 from chrys.service.mutations.tool_names import _FILE_TOOLS, _IMPLICIT_WRITE_TOOLS
 from chrys.service.tools.builtins.web.progress import web_progress_callback
 from chrys.service.tools.result_metadata import process_effects_completed, tool_result_metadata
+from chrys.service.tools.spill import close_deferred_spills, open_deferred_spills
 from chrys.service.trajectory.preparation import (
     PreparationOutcome,
     PreparationScope,
@@ -447,6 +447,7 @@ class ToolEventMiddleware(FunctionMiddleware):
         move_to_background: Callable[[ShellToBackground], Awaitable[None]] | None = None
         generic_metadata: dict[str, object] = {}
         generic_metadata_token = tool_result_metadata.set(generic_metadata)
+        deferred_spills, deferred_spills_token = open_deferred_spills()
         process_completion = asyncio.Event()
         process_completion_token = process_effects_completed.set(process_completion)
         payload_observation: dict[str, object] = {}
@@ -568,6 +569,7 @@ class ToolEventMiddleware(FunctionMiddleware):
             if move_to_background is not None:
                 await self._bus.unsubscribe(ShellToBackground, move_to_background)
             tool_result_metadata.reset(generic_metadata_token)
+            close_deferred_spills(deferred_spills_token)
             process_effects_completed.reset(process_completion_token)
             tool_payload_observation.reset(payload_observation_token)
 
@@ -726,7 +728,10 @@ class ToolEventMiddleware(FunctionMiddleware):
                         rejected=rejected,
                         duration_ms=duration_ms,
                     )
-                    hook_decision = await fire_after_tool_hooks(
+                    card_text, model_text, _ = await fire_after_tool_hooks(
+                        context=context,
+                        raised_text=raised_text,
+                        deferred_spills=deferred_spills,
                         manager=self._hook_manager,
                         session_id=self._session_id,
                         profile_name=self._profile_name,
@@ -745,7 +750,6 @@ class ToolEventMiddleware(FunctionMiddleware):
                         target_operation_id=trajectory.operation_id if trajectory is not None else None,
                         origin=origin,
                     )
-                    card_text, model_text = finish_result_hooks(context, result_text, raised_text, hook_decision)
                     structured_error_kind = metadata.get(TOOL_ERROR_KIND_METADATA_KEY)
                     if not isinstance(context.metadata, dict):
                         context.metadata = {}

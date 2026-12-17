@@ -92,6 +92,7 @@ class PromptShortcut:
     agent: str = ""
     model: str = ""
     plugin_pin: ManagedComponentPin | None = None
+    uses: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 def global_shortcuts_dir(config_dir: Path) -> Path:
@@ -253,6 +254,7 @@ def prompt_shortcut_sources(
                     path=str(entry.shortcut_path),
                     description=entry.description or f"Plugin {route}",
                     plugin_pin=entry.pin,
+                    uses=entry.uses,
                 )
                 kept[key] = command
                 by_folder.setdefault(entry.shortcut_path.parent, []).append(command)
