@@ -104,6 +104,17 @@ class MCPServerConfig:
     max_tool_result_tokens: int | None = None
 
 
+@dataclass(kw_only=True)
+class BoundMCPServer(MCPServerConfig):
+    """Build-local server. Only references, never resolved credentials, enter profiles."""
+
+    binding: str
+    optional: bool
+    credentials: dict[str, dict[str, str]]
+    authorization: str
+    activation: str = ""
+
+
 @dataclass
 class SkillResourceConfig:
     """Configuration for a skill resource (supplementary content)."""
@@ -405,3 +416,10 @@ class AgentProfile:
     compaction: CompactionConfig = field(default_factory=CompactionConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(kw_only=True)
+class BoundAgentProfile(AgentProfile):
+    """Keep the stable selector separate from the binding used for context compatibility."""
+
+    binding: str

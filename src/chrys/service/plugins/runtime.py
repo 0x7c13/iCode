@@ -1,0 +1,287 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Build-local profile overlays and admission of managed agent, model and server bindings."""
+
+from __future__ import annotations
+
+import os
+from copy import copy
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from chrys.foundation import guard
+from chrys.foundation.models.plugins import canonical_sha256, path_safe_key
+from chrys.foundation.platform import get_platform
+from chrys.foundation.trajectory.fingerprint import fingerprint_json
+from chrys.foundation.trajectory.keys import load_or_create_fingerprint_key
+from chrys.service.plugins.bindings import consumer_name, model_target
+from chrys.service.plugins.errors import PluginError
+from chrys.service.plugins.resolver import ResolvedPluginView, resolve_scope_view
+from chrys.service.plugins.state import load_state
+from chrys.service.profiles.agents.loader import parse_agent_mapping, parse_mcp_server
+from chrys.service.profiles.agents.registry import AgentProfileRegistry
+from chrys.service.profiles.agents.schema import (
+    AgentProfile,
+    BoundAgentProfile,
+    BoundMCPServer,
+    ModelConfig,
+    SubAgentRef,
+)
+from chrys.service.profiles.models.loader import parse_model_mapping
+from chrys.service.profiles.models.registry import ModelProfileRegistry
+from chrys.service.profiles.models.schema import BoundModelProfile, ModelProfile
+
+if TYPE_CHECKING:
+    from chrys.foundation.config.settings import Settings
+
+
+@lru_cache(maxsize=1)
+def _credential_key(config_dir: Path) -> bytes:
+    # Loaded during off-thread preparation. Session continuation survives a process restart.
+    with guard.host_storage():
+        return load_or_create_fingerprint_key(config_dir)
+
+
+def credential_snapshot(names: tuple[str, ...]) -> tuple[dict[str, str | None], str]:
+    """Fingerprint exactly the values supplied to the client, without persisting them."""
+    values = {name: os.environ.get(name) for name in sorted(set(names)) if name}
+    if not values:
+        return {}, canonical_sha256({})
+    return values, fingerprint_json(_credential_key(get_platform().config_dir), "chrys.plugins.credentials", values)
+
+
+def credential_stamp(names: tuple[str, ...]) -> str:
+    return credential_snapshot(names)[1]
+
+
+@dataclass(frozen=True)
+class Selection:
+    agent: str
+    children: tuple[str, ...]
+    models: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Admission:
+    selection: Selection
+    digest: str
+    credentials: tuple[str, ...]
+    stamp: str
+
+
+@dataclass
+class Catalog:
+    agents: dict[str, AgentProfile] = field(default_factory=dict)
+    models: dict[str, ModelProfile] = field(default_factory=dict)
+    private_agents: dict[str, AgentProfile] = field(default_factory=dict)
+    private_models: dict[str, ModelProfile] = field(default_factory=dict)
+    servers: dict[str, list[BoundMCPServer]] = field(default_factory=dict)
+    identities: dict[str, list[str]] = field(default_factory=dict)
+    blocked: set[str] = field(default_factory=set)
+    targets: dict[str, dict[str, str]] = field(default_factory=dict)
+    model_refs: dict[str, dict[str, object]] = field(default_factory=dict)
+
+    def publish(self, agents: AgentProfileRegistry | None, models: ModelProfileRegistry | None) -> None:
+        if agents is not None:
+            agents.managed = self.agents.copy()
+        if models is not None:
+            models.managed = self.models.copy()
+
+    def admission(self, selection: Selection) -> Admission:
+        names = [consumer_name(selection.agent), *(consumer_name(selection.agent, c) for c in selection.children)]
+        names.extend(selection.models)
+        if self.blocked.intersection(names):
+            raise ValueError("Managed plugin authorization is no longer valid. Re-enable the plugin and reload.")
+        pins = [pin for name in names for pin in self.identities.get(name, ())]
+        env = {
+            ref["env"] for name in names for server in self.servers.get(name, ()) for ref in server.credentials.values()
+        }
+        for mid in selection.models:
+            model = self.models.get(mid) or self.private_models.get(mid)
+            if isinstance(model, BoundModelProfile) and model.key_env:
+                env.add(model.key_env)
+        keys = tuple(sorted(env))
+        return Admission(selection, canonical_sha256(pins) if pins else "", keys, credential_stamp(keys))
+
+
+def catalog_from_view(view: ResolvedPluginView) -> Catalog:
+    catalog = Catalog()
+    for item in view.plugins:
+        act = item.activation
+        if not act or item.status in ("inactive", "masked"):
+            continue
+        if item.status != "active":
+            catalog.blocked.update(item.inherited_consumers)
+            catalog.blocked.update(r["consumer"] for r in act.choices.mounts.values())
+            catalog.blocked.update(consumer_name(f"{item.plugin_id}:{root}") for root in act.selected_roots)
+            continue
+        manifest = item.manifest
+        if not manifest:
+            continue
+        for mount in item.bindings.get("mounts", {}).values():
+            if not mount["consumer"].startswith(f"chat:{item.plugin_id}:agent/"):
+                catalog.targets[mount["consumer"]] = mount
+        agents = {}
+        for node, grant in zip(item.bindings["nodes"], item.binding_grants, strict=True):
+            ref = grant.component_ref
+            cid = ref.component_id
+            route = ref.qualified_route
+            comp = manifest.components[cid]
+            path = grant.consumer_path
+            if path.hops and path.hops[-1].slot == "requires":
+                continue
+            consumer = node["consumer"]
+            identity = canonical_sha256([view.execution_scope, grant.to_dict()])
+            root = not path.hops
+            target = route if root and comp.kind == "model" else consumer
+            catalog.identities.setdefault(target, []).append(identity)
+            if comp.kind == "agent":
+                raw = parse_agent_mapping(dict(comp.profile or {}), Path(comp.path))
+                raw.id = path_safe_key(ref.to_dict(), prefix="agent_")
+                raw.name = raw.display_name = route
+                raw.sub_agent_only = raw.sub_agent_only or not root
+                agent = BoundAgentProfile(**vars(raw), binding=identity)
+                if native := node.get("model"):
+                    agent.model = ModelConfig(native["native_id"])
+                    catalog.model_refs[consumer] = native
+                agents[consumer] = agent
+                if root:
+                    catalog.agents[route] = agent
+                else:
+                    catalog.private_agents[consumer] = agent
+            elif comp.kind == "model":
+                raw_model = parse_model_mapping(dict(comp.profile or {}), Path(comp.path))
+                mid = route if root else f"{consumer}:{route}"
+                model = BoundModelProfile(
+                    **vars(replace(raw_model, id=mid, name=mid)),
+                    binding=identity,
+                    key_env=node.get("api_key", {}).get("env", ""),
+                )
+                (catalog.models if root else catalog.private_models)[mid] = model
+            elif comp.kind == "mcp":
+                data = dict(node["server"])
+                refs = data.pop("env", {}) if data["transport"] == "stdio" else data.pop("headers", {})
+                data["resolve_header_templates"] = False
+                server = BoundMCPServer(
+                    **vars(parse_mcp_server(data)),
+                    binding=identity,
+                    optional=node["optional"],
+                    credentials=refs,
+                    authorization="",
+                )
+                catalog.servers.setdefault(consumer, []).append(server)
+        for node, grant in zip(item.bindings["nodes"], item.binding_grants, strict=True):
+            cid = node["component"]
+            consumer = node["consumer"]
+            hops = grant.consumer_path.hops
+            if hops and hops[-1].slot == "sub_agents":
+                parent = agents[consumer.rsplit("/sub_agents:", 1)[0]]
+                parent.sub_agents.agents.append(
+                    SubAgentRef(
+                        profile=grant.component_ref.qualified_route, tool_name=manifest.components[cid].local_id
+                    )
+                )
+            elif hops and hops[-1].slot == "model":
+                agents[consumer].model = ModelConfig(f"{consumer}:{grant.component_ref.qualified_route}")
+    return catalog
+
+
+def read_catalog(cwd: str | Path | None) -> Catalog:
+    directory = get_platform().config_dir
+    with guard.host_storage():
+        state = load_state(directory)
+    if not state.persisted:
+        return Catalog()
+    scope = state.resolve_scope("workdir" if cwd else "user", cwd or None)
+    return catalog_from_view(resolve_scope_view(directory, state, scope.scope_key, bindings_only=True))
+
+
+def discover_profiles(
+    cwd: str | Path | None, agents: AgentProfileRegistry | None, models: ModelProfileRegistry | None
+) -> None:
+    """Expose only selected roots. Private profiles exist solely on build copies."""
+    try:
+        catalog = read_catalog(cwd)
+    except PluginError, OSError, ValueError:
+        catalog = Catalog()
+    catalog.publish(agents, models)
+
+
+def prepare_profiles(
+    cwd: str,
+    profile: AgentProfile,
+    agents: AgentProfileRegistry | None,
+    models: ModelProfileRegistry | None,
+    settings: Settings,
+) -> tuple[Catalog, Admission, AgentProfile, AgentProfileRegistry | None, ModelProfileRegistry | None]:
+    from chrys.service.profiles.models.resolver import resolve_for_agent
+
+    try:
+        catalog = read_catalog(cwd)
+    except PluginError, OSError, ValueError:
+        catalog = Catalog()
+    if ":agent/" in profile.name:
+        selected = catalog.agents.get(profile.name)
+        if not selected or selected.id != profile.id or selected.sub_agent_only:
+            raise ValueError("The selected managed agent is unavailable. Select an authorized agent.")
+        profile = selected
+    agents = copy(agents) if agents else AgentProfileRegistry()
+    models = copy(models) if models else ModelProfileRegistry()
+    catalog.publish(agents, models)
+    models.managed.update(catalog.private_models)
+    for selector in (settings.model_profile, settings.model_profile_override):
+        if selector and ":model/" in selector and selector not in catalog.models:
+            raise ValueError("Selected managed model is unavailable. Select an authorized model.")
+
+    def attach(agent: AgentProfile, consumer: str) -> AgentProfile:
+        mid = agent.model.profile_id
+        if (
+            mid
+            and ":model/" in mid
+            and mid not in catalog.models
+            and not (mid.startswith(f"{consumer}:") and mid in catalog.private_models)
+        ):
+            raise ValueError("A bound model is unavailable.")
+        if (target := catalog.targets.get(consumer)) and (
+            target["profile"] != agent.id or target["parent"] != profile.id
+        ):
+            raise ValueError("The native agent changed. Review the attachment again.")
+        if reference := catalog.model_refs.get(consumer):
+            selected_model = models.get(agent.model.profile_id)
+            if not selected_model or any(v != reference[k] for k, v in model_target(selected_model).items()):
+                raise ValueError("Reload the native model before using this binding.")
+        servers = catalog.servers.get(consumer, ())
+        if not servers:
+            return agent
+        mounted = [
+            replace(server, authorization=credential_stamp(tuple(r["env"] for r in server.credentials.values())))
+            for server in servers
+        ]
+        return replace(agent, tools=replace(agent.tools, mcp=[*agent.tools.mcp, *mounted]))
+
+    profile = attach(profile, consumer_name(profile.name))
+    children = []
+    active = resolve_for_agent(models, settings, profile)
+    used_models = [active.id]
+    for ref in profile.sub_agents.agents:
+        consumer = consumer_name(profile.name, ref.profile)
+        sub = catalog.private_agents.get(consumer) if ":agent/" in ref.profile else agents.get(ref.profile)
+        if not sub:
+            if ":agent/" in ref.profile:
+                raise ValueError("A bound sub-agent is unavailable.")
+            continue
+        if sub.acp is not None:
+            continue
+        children.append(ref.profile)
+        adjusted = attach(sub, consumer)
+        if adjusted is not sub or consumer in catalog.private_agents:
+            agents.managed[ref.profile] = adjusted
+        used_models.append(resolve_for_agent(models, settings, adjusted, fallback=active).id)
+    admission = catalog.admission(Selection(profile.name, tuple(children), tuple(used_models)))
+    for mid in used_models:
+        bound = models.managed.get(mid)
+        if isinstance(bound, BoundModelProfile):
+            models.managed[mid] = replace(bound, authorization=credential_stamp((bound.key_env,)))
+    return catalog, admission, profile, agents, models

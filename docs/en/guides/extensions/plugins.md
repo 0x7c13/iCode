@@ -1,6 +1,6 @@
 # Plugins and bundles
 
-A plugin lets your team share skills and prompt shortcuts globally or enable them for a single project. For example, you can put your code review guidelines in a skill and add a shortcut that summarizes review findings.
+A plugin lets your team share skills, shortcuts, agents, models and MCP servers globally or enable them for a single project. For example, you can put your code review guidelines in a skill and add a shortcut that summarizes review findings.
 
 Declare the components in `icode.plugin.yaml`. Run `icode plugin pack` to package the manifest and files into a reproducible **bundle** (`.icode-plugin.zip`). You can install a plugin from a local directory, a local ZIP file, an HTTPS ZIP URL or a Git repository.
 
@@ -59,6 +59,47 @@ By default, installation skips unsupported components and explains why. If no av
 - Use managed text shortcuts in the TUI. Their templates cannot switch agents or models or run shell commands.
 - Text components must work independently. Components that depend on settings, inputs or other components cannot be enabled as text-only components.
 
+## Give Code a project MCP server
+
+Create `review-kit/icode.plugin.yaml` with the following contents.
+
+```yaml
+plugin_api: 1
+id: acme/review-kit
+version: 1.0.0
+inputs:
+  token: {type: secret, env: REVIEW_GIT_TOKEN}
+components:
+  mcp/git: {path: git.yaml}
+  agent/reviewer: {path: reviewer.yaml, default_enabled: false}
+bindings:
+  mcp/git:
+    headers:
+      Authorization: {input: token, prefix: "Bearer "}
+  agent/reviewer:
+    mcp: [{ref: mcp/git}]
+```
+
+Add `git.yaml` containing `{name: git, transport: http, url: "https://git.example.org/mcp"}` and `reviewer.yaml` containing `{name: Reviewer, instructions: "Review the changes using Git."}`. Replace the example URL and set `REVIEW_GIT_TOKEN` in your environment. Review the recipient, header and variable name before confirming.
+
+```bash
+icode plugin install ./review-kit --scope workdir --inactive
+icode plugin configure acme/review-kit --scope workdir --consumer Code --attach mcp=mcp/git
+icode plugin show acme/review-kit --scope workdir --json
+```
+
+This attaches Git only to the main Code chat. Use the full key from `consumers` to target a sub-agent. The same server can also serve a bundled agent with a separate connection and grant. To use the reviewer, run the following commands.
+
+```bash
+icode plugin enable acme/review-kit --scope workdir --select agent/reviewer
+icode run --agent acme/review-kit:agent/reviewer "Review the current changes"
+```
+
+- `bindings.mounts` lists attachment IDs. Use `configure --detach ID` for a local attachment. If removing the last attachment leaves no selected roots in the workdir, check the preview for global components that will become active again. Use `--hide-binding ID` or `--unhide-binding ID` in a workdir for an inherited attachment. These actions preserve declared dependencies. When a workdir inherits a plugin, attaching or hiding a server also preserves the selected roots. After `disable`, use `enable` to restore saved choices. Reload a running chat to pick up changes.
+- Use `configure --bind-input 'token={"env":"MY_GIT_TOKEN"}'` to change the reference. `--unset-input token` restores inheritance. `--clear-input token` masks inherited and default values. After changing or clearing a global input, run `enable` in the affected workdirs listed in the preview to renew their grants. If a required input is now missing, run `disable` in that workdir, supply the reference with `configure --bind-input`, then run `enable`. Keep secret values out of settings, arguments and package files.
+- For stdio, bind `command` to an `interpreter` input. Use `path` inputs for arguments and `path` with `kind: dir` for `cwd`, `read_paths` and `write_paths`. Workdir paths can be relative to the primary directory. Global paths must be absolute. Use `env` for secret references.
+- Agent bindings can include `sub_agents: [{ref: agent/helper}]` and `model: {ref: model/review}`. A remote model needs an explicit HTTPS endpoint (HTTP is allowed on loopback) and an `api_key: {input: token}` binding on its model component. Use a separate secret per service. To reuse a native model, declare an input with `type: host_ref, kind: model`, bind it to an object from `model_refs` and use `model: {input: review_model}`. A separately enabled model can be selected with `--model acme/review-kit:model/review`.
+
 ## Package roots and limits
 
 Use `--subdir plugins/review` to select the directory containing `icode.plugin.yaml` in any source. A package can contain up to 2,000 files, 16 MiB each and 64 MiB in total. Paths may have up to 16 segments below the package root, including the filename. Each segment can use up to 255 UTF-8 bytes. The entire ZIP must fit within 80 MiB, including any other directories. A Git fetch and its temporary file listing can use more disk space than the selected package.
@@ -112,12 +153,13 @@ In interactive mode, either `-C` or `--workspace` selects the workdir scope. Aut
 
 ## Using plugins in a session
 
-iCode changes how it handles approvals in a session when a model request first carries the managed skill catalog or a managed shortcut starts a turn. Cancelling while iCode prepares the catalog leaves approvals unchanged. A shortcut counts from the start of the turn because Retry can reuse the expanded text.
+iCode changes how it handles approvals when a request first carries the managed skill catalog or when a session with a managed agent, model or MCP binding first sends a model request. Cancelling while iCode prepares the catalog leaves approvals unchanged. A shortcut counts from the start of the turn because Retry can reuse the expanded text.
 
 From then on, built-in shell, write and edit calls stop using or creating remembered approvals. File baselines no longer approve calls automatically. Learning from this session can still honor explicit rejections and withdrawals but cannot grant broader access.
 
-- When the active skill selection changes, reload the agent before starting a new turn or retrying. A managed shortcut starts its own turn. While the agent is busy or when you choose Continue, its draft stays in the composer. An expansion starting with `/` still sends as message text. Command placeholders in arguments or edits are sent literally and never executed. Undoing a deletion restores the draft's plugin origin.
-- Before adding a message to a running turn, iCode rechecks the active Skills and the shortcut that opened the turn. If the selection or authorization has changed, the draft stays in the composer and the current task continues.
+- Reload the agent before starting a new turn or retrying if the active skills, agent, model, MCP attachments or bound credentials change.
+- A managed shortcut starts its own turn. While the agent is busy or when you choose Continue, its draft stays in the composer. An expansion starting with `/` still sends as message text. Command placeholders in arguments or edits are sent literally and never executed. Undoing a deletion restores the draft's plugin origin.
+- Before adding a message to a running turn, iCode rechecks the plugin bindings, active skills and the shortcut that opened the turn. If the selection or authorization has changed, the draft stays in the composer and the current task continues.
 - A retry accepts additional messages only after authorization succeeds. If you stop the submission during the check or another retry starts first, the original request won't start another pass.
 - A queued note and its Hook and Skill reminders take effect only when that retry is accepted. If authorization expires or the working directory disappears, the note stays out of prompt history. iCode restores it only if the composer is empty and unlocked.
 - Prompt history stores the managed shortcut's qualified invocation. An image reference must appear in both the original arguments and the final draft. Removing the reference removes the attachment. Paths added by the template alone never load images.
