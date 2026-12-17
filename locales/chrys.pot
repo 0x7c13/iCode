@@ -6361,6 +6361,12 @@ msgstr ""
 msgid "tui.commands.description.new"
 msgstr ""
 
+#. English: Inspect plugins, preview changes and run confirmed tests
+#. chrys-meta={"fingerprint":"c00b9068e1c153156b635b28f26e604aee68def6e19df7a2fcf20b7bc1719947","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/commands.py
+msgid "tui.commands.description.plugins"
+msgstr ""
+
 #. English: Set or clear a custom session title
 #. chrys-meta={"fingerprint":"ce608ff632e8e9ccf20d24eb8c1f229e44e14e668a53fd4fa8f5e3619e937c61","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/commands.py
@@ -9131,6 +9137,16 @@ msgstr ""
 msgid "tui.man.options.supports_subcommands"
 msgstr ""
 
+#. English: Use /plugins to list plugins or /plugins show <id> for settings and
+#. bindings. Use /plugins install <source> --scope workdir for this folder or
+#. --scope user for all folders. Changes require confirmation. /plugins test
+#. <id> <component> asks separately before connecting to MCP or loading a
+#. workflow.
+#. chrys-meta={"fingerprint":"7fdbc6a555507858c13fb710b1dd07ca2acb88f772b7b50bc40a7c8ca7c2739f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/commands.py
+msgid "tui.man.plugins.body"
+msgstr ""
+
 #. English: Read settings, agent profiles, model profiles, hooks, themes and
 #. prompt shortcuts from disk, reconnect MCP servers, then rebuild the current
 #. agent with its memory and skills. Run this command when the current turn or
@@ -11109,6 +11125,24 @@ msgstr ""
 #. chrys-meta={"fingerprint":"4f5a72fa2720eb99a32fdf149c7d187cccf9caea16123aeeeb610f9dd7d7d9f5","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/page_navigator.py
 msgid "tui.page_navigator.previous"
+msgstr ""
+
+#. English: Apply plugin changes?
+#. chrys-meta={"fingerprint":"d3a6e52081c400ae32fba505cab52ac7f3ca113c56e08da8f1a127b09cf512b9","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/screen.py
+msgid "tui.plugins.apply"
+msgstr ""
+
+#. English: Run this plugin test once?
+#. chrys-meta={"fingerprint":"a87d20f8c3e48eb5a14b72cf4071dd64861585b148062e8252be16eaf8bd53e2","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/screen.py
+msgid "tui.plugins.test"
+msgstr ""
+
+#. English: Plugins
+#. chrys-meta={"fingerprint":"aa084dee0e997c4fdd32b398d9102b41f752c61b573484f93b61c740175b48a0","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/screen.py
+msgid "tui.plugins.title"
 msgstr ""
 
 #. English: Add and Save
@@ -18274,6 +18308,12 @@ msgstr ""
 msgid "tui.workflow.pick_hint"
 msgstr ""
 
+#. English: Plugin bindings
+#. chrys-meta={"fingerprint":"bbf76bc39d1aca4e3a50f55a984f510144806527634451dc4d4f2cadf123afa6","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/text.py
+msgid "tui.workflow.plugin_bindings"
+msgstr ""
+
 #. English: Workflow preview timed out.
 #. chrys-meta={"fingerprint":"60c2a1ebdd9d519bd357eeae7053ee9937c8b1ad59471a17d1a751dc559257cf","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/text.py
@@ -18370,6 +18410,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"c477ba92dd6e4e1569eaaad77b0cb8810d43d0a5f8114a41ac6b41779c6b5ec5","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/text.py
 msgid "tui.workflow.source.global"
+msgstr ""
+
+#. English: plugin
+#. chrys-meta={"fingerprint":"64446e3ca459154470f4b7c6917c9d94fa1e59466902cc7e141001010012c1d7","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/text.py
+msgid "tui.workflow.source.plugin"
 msgstr ""
 
 #. English: working directory

@@ -12,6 +12,7 @@ from unittest.mock import create_autospec
 import pytest
 from textual.widgets import Select, Static
 
+from chrys.app.tui.screens.dialogs.workflow_confirm import WorkflowConfirmDialog
 from chrys.app.tui.screens.dialogs.workflow_input import WorkflowInputDialog
 from chrys.app.tui.screens.main.model_indicator import ModelIndicatorState
 from chrys.app.tui.widgets.chrome.status_bar import StatusBar
@@ -21,7 +22,11 @@ from chrys.foundation.events import types as events
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.models.execution import ExecutionSnapshot
 from chrys.foundation.models.workflow_session import WorkflowModelSelection
+from chrys.foundation.platform import get_platform
 from chrys.foundation.trajectory.ids import new_analytics_id
+from chrys.service.plugins.plan import apply_plan, plan_install
+from chrys.service.plugins.runtime import read_catalog
+from chrys.service.plugins.state import ensure_empty_state_initialized
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile
@@ -32,7 +37,7 @@ from tests.orchestration.workflows._hosting import make_profile, make_workdir, w
 from tests.support.event_capture import capture_event_sequence
 from tests.support.tui_app_harness import make_chrys_app
 from tests.support.tui_helpers import click_when_settled
-from tests.support.waiting import wait_for
+from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 
 from ._workflow_support import WorkflowEngine, dismiss_workflow_notice, open_workflow, switch_mode, workflow_selection
 
@@ -109,6 +114,8 @@ async def test_unset_workflow_model_waits_for_a_usable_chat_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chat_selector: str
 ) -> None:
     monkeypatch.chdir(workdir_workflow(tmp_path))
+    if chat_selector:
+        ensure_empty_state_initialized(get_platform().config_dir)
     agents, models = registries()
     app = make_chrys_app(
         tmp_path / "sessions",
@@ -135,6 +142,55 @@ async def test_unset_workflow_model_waits_for_a_usable_chat_model(
         main._set_active_model_profile_id(MODEL_B.profile_id)
         await switch_mode(main, pilot)
         assert workflow.model == MODEL_A
+
+
+async def test_draft_reviews_a_model_from_the_workflow_directory_before_submission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = workdir_workflow(tmp_path)
+    monkeypatch.chdir(project)
+    package = tmp_path / "kit"
+    package.mkdir()
+    (package / "icode.plugin.yaml").write_text(
+        "plugin_api: 1\nid: acme/kit\nversion: 1.0.0\ncomponents:\n  model/local: {path: local.yaml}\n",
+        encoding="utf-8",
+    )
+    (package / "local.yaml").write_text("name: Local\nprovider: mock\nmodel_id: mock-local\n", encoding="utf-8")
+    config = get_platform().config_dir
+    plan, fetched = plan_install(config, str(package), scope="workdir", primary_cwd=project)
+    apply_plan(config, plan, fetched_source=fetched, confirm_digest=plan.plan_digest)
+    (profile_id,) = read_catalog(project).models
+    agents, models = registries()
+    bus = EventBus()
+    app = make_chrys_app(
+        tmp_path / "sessions",
+        settings=Settings(model_profile=MODEL_A.profile_id),
+        engine=WorkflowEngine(),
+        event_bus=bus,
+        model_registry=models,
+    )
+    async with app.run_test(size=(140, 44)) as pilot:
+        main = app._main_screen
+        assert main is not None
+        main._services.agent_registry = agents
+        await open_workflow(main, pilot, "review")
+        async with capture_event_sequence(bus, events.WorkflowRunRequest) as requests:
+            main._workflow.run_control.collect_input()
+            await wait_for(lambda: isinstance(app.screen, WorkflowInputDialog) and app.screen.is_mounted, pilot=pilot)
+            app.screen.query_one(Select).value = profile_id
+            await click_when_settled(pilot, "#workflow-input-start")
+            await wait_for(
+                lambda: isinstance(app.screen, WorkflowConfirmDialog) and app.screen.is_mounted,
+                pilot=pilot,
+                timeout=ENGINE_TURN_TIMEOUT,
+            )
+            assert not requests
+            await click_when_settled(pilot, "#workflow-confirm-yes")
+            await wait_for(lambda: bool(requests), pilot=pilot)
+            request = requests[0]
+            assert request.target.model and request.target.model.profile_id == profile_id
+            assert request.pins and request.pins.binding_digest
+            await bus.publish(events.WorkflowRunRejected(request_id=request.request_id, error="test"))
 
 
 async def test_model_picker_is_workflow_local_and_locked_through_run_drain(

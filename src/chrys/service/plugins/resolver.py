@@ -434,7 +434,7 @@ def resolve_scope_view(
             pin = _component_pin(execution_scope, inst, grant, comp.data_format)
             text = comp.text
             if text is None:
-                if comp.kind in ("agent", "model", "hook") and grant in bound:
+                if comp.kind in ("agent", "model", "hook", "workflow") and grant in bound:
                     active_grants.append(grant)
                 continue
             if comp.kind == "skill":
