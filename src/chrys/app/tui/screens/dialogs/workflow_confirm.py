@@ -53,6 +53,16 @@ class WorkflowConfirmDialog(BaseDialog[bool]):
                     TabPane(Content.from_text(self._label(INFO_TAB), markup=False), id="workflow-confirm-info-tab"),
                     VerticalScroll(id="workflow-confirm-info-scroll"),
                 ):
+                    if isinstance(self.preview, WorkflowPreview) and self.preview.plugin_bindings:
+                        import json
+
+                        yield Static(
+                            Text(
+                                self._label(text.PLUGIN_BINDINGS)
+                                + "\n"
+                                + json.dumps(self.preview.plugin_bindings, indent=2)
+                            )
+                        )
                     yield WorkflowInfo(
                         WorkflowInfoData.from_inspection(self.preview)
                         if isinstance(self.preview, WorkflowInspection)
