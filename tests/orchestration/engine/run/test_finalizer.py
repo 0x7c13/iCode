@@ -195,11 +195,18 @@ class _Host:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("steer", [True, False])
 async def test_only_retained_partial_answer_keeps_its_context(steer: bool) -> None:
+    from chrys.service import extension_state
+    from chrys.service.extension_events import ExtensionEvents
+
     host = _Host([])
     backend = host.current.loaded.bindings.backend
     backend.partial_answer = (Content.from_text("partial"),)
     session = backend.session
-    session.context_delivery = delivery = ContextDelivery()
+    session.context_delivery = backend._extension_delivery = delivery = ContextDelivery()
+    events = ExtensionEvents({})
+    backend.owner = SimpleNamespace(extension_scope=SimpleNamespace(events=events))
+    # A successful reset leaves the old target invalid until its replacement commits.
+    events.invalid_context["tests"] = "withdrawal"
     delivery.stage(("scope", "tests", "results"), "staged")
     attempt = delivery.begin(session, False, None)
     projection, _ = attempt.prepare({}, len).project([Message("user", ["go"])])
@@ -229,10 +236,15 @@ async def test_only_retained_partial_answer_keeps_its_context(steer: bool) -> No
 
         await finalizer.settle_steered_pass([], withdraw=withdraw)
         assert Ledger.load(backend.history_state) == Ledger()
+        assert events.invalid_context == {"tests": "withdrawal"}
     else:
         await finalizer.finalize()
-        [retained] = Ledger.load(backend.history_state).placements
+        extension_state.checkpoint(backend.history_state, {}, events)
+        ledger = Ledger.load(backend.history_state)
+        [retained] = ledger.placements
         assert not retained.confirmed
+        assert ledger.targets == (retained.target,)
+        assert retained.target.text == "staged"
     assert not delivery.commit(session, "req")
 
 

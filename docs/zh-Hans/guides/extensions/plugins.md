@@ -1,6 +1,6 @@
 # 插件与 Bundle
 
-用插件把团队常用的 Skill、快捷指令、Agent、模型和 MCP 服务放在一起，按项目启用或全局共享。例如，团队可以把代码评审规则写成 Skill，再用快捷指令生成评审摘要。
+用插件把团队常用的 Skill、快捷指令、Agent、模型、MCP 服务、Python 扩展和脚本 Hook 放在一起，按项目启用或全局共享。例如，团队可以把代码评审规则写成 Skill，再用快捷指令生成评审摘要。
 
 插件用 `icode.plugin.yaml` 声明组件。`icode plugin pack` 把清单和包内文件打成一个可分发的 **Bundle**（`.icode-plugin.zip`）。你也可以直接从本地目录、本地 ZIP、HTTPS ZIP 或 Git 仓库安装。
 
@@ -102,6 +102,57 @@ icode run --agent acme/review-kit:agent/reviewer "Review the current changes"
 - Agent 可声明 `sub_agents: [{ref: agent/helper}]` 和 `model: {ref: model/review}`。远程模型需要显式 HTTPS 地址（本机回环地址允许 HTTP），并在模型组件上绑定 `api_key: {input: token}`。不同服务请分别声明密钥。要复用本机模型，声明 `type: host_ref, kind: model` 的输入，绑定到 `model_refs` 中的对象，Agent 用 `model: {input: review_model}` 引用。单独启用的模型可用 `--model acme/review-kit:model/review` 选择。
 - 在 TUI 中用 `$` 选择受管模型只影响当前会话。默认模型缺失时，重新加载不会自动选用插件模型。
 - 恢复会话保存的模型选择时，iCode 会核对插件来源。来源变更或旧会话没有记录来源时，请用 `--model` 重新选择。若快照中的受管 Agent 在目标目录不可用，回滚会在更改会话和工作文件前停止。
+
+## 给 Code 挂载 Python 扩展
+
+只有信任作者和包内容时才授权。扩展的 Python 代码在 iCode 进程内运行，导入模块就可以执行代码。安装和预览只读声明。构建选中的 Agent 时，iCode 核验授权和包内容，导入后再核对实际注册的接口。已经导入的包切换版本时需要重启 iCode。
+
+在 `check-kit/icode.plugin.yaml` 写入以下清单。
+
+```yaml
+plugin_api: 1
+id: acme/check-kit
+version: 1.0.0
+settings:
+  strict: {type: boolean, default: false}
+components:
+  extension/checks:
+    path: checks
+    runtime: host
+    settings: [strict]
+    exports: {tools: [check_mode]}
+```
+
+`check-kit/checks/__init__.py`
+
+```python
+from chrys.extensions import Extension, ToolContext
+
+extension = Extension()
+
+
+@extension.tool
+async def check_mode(ctx: ToolContext) -> str:
+    """Report the configured review mode."""
+    return "strict" if ctx.settings["strict"] else "standard"
+```
+
+```sh
+icode plugin install ./check-kit --scope workdir --inactive
+icode plugin configure acme/check-kit --scope workdir --consumer Code --attach extensions=extension/checks
+icode plugin configure acme/check-kit --scope workdir --set strict=true
+```
+
+- 包内 Agent 可声明 `extensions: [{ref: extension/checks}]`。快捷指令可用 `uses: [{ref: extension/checks, tools: [check_mode]}]` 要求当前 Agent 已具备指定工具。发送和重试都会核验，缺少工具时不会自动挂载。
+- 在 `exports` 中列出工具、上下文、工具钩子和观察者，分别使用 `tools`、`contexts`、`before_tool_hooks`、`after_tool_hooks` 和 `observers`。观察者按装饰器名列出。使用运行时工厂时加上 `exports.runtime: build`。需要通过 `ctx.model` 调用当前模型时，在组件上声明 `uses_model: true`。
+- `ctx.settings` 和 `ctx.inputs` 只提供声明的只读设置和绝对路径。用 `ctx.binding_id` 区分绑定，用 `data_format` 区分数据格式。停用或升级会保留扩展的数据目录。修改设置后绑定 ID 保持不变。扩展工具按自身审批声明和宿主策略执行，已有规则可要求审批，同名免审规则不自动适用。
+- 按 `"vision" in ctx.model_capabilities` 判断模型能否看图。通过 `ToolOutput(text="...", images=(ImageData(data, "image/png"),))` 返回 PNG、JPEG 或 WebP。审查钩子只收到文字和图片数。返回空字符串将同时扣留文字和图片。若动作可能已执行，先核对结果再决定是否重试。
+
+## 随包分发脚本 Hook
+
+在 `components` 下声明 `hook/format: {path: hooks/format.yaml, entry: format}`。在原生 Hook 文件中给 ID 为 `format` 的条目设置 `run: {type: script, path: format.py}`。脚本放在 `hooks/format.py`。同包内同一事件和阶段的 Hook 按清单声明顺序运行，不受 `--select` 参数顺序影响。Hook 默认关闭，使用 `--select hook/format` 显式选择。支持阻塞和非阻塞执行，不支持分离进程或持久投递。
+
+在 `bindings` 下按组件 ID 配置 `interpreter: {input: python}`、`args` 和 `env`。解释器须声明为 `interpreter` 输入。凭据通过 `env` 绑定 `secret` 引用。默认的 Python 脚本使用 iCode 当前解释器，不自动安装依赖。修改脚本后需更新插件并重新授权。
 
 ## 包根目录与大小限制
 
