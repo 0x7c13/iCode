@@ -38,6 +38,7 @@ from chrys.service.plugins.store import PluginStore
 from chrys.service.skills.loader import DEFAULT_RESOURCE_EXTENSIONS, DEFAULT_SEARCH_DEPTH, SKILL_FILE_NAME
 
 if TYPE_CHECKING:
+    from chrys.foundation.events.types import RuntimeExtensionDetails
     from chrys.service.plugins.runtime import Admission
 
 
@@ -62,6 +63,19 @@ class ManagedShortcutEntry:
     description: str
     content: str
     pin: ManagedComponentPin
+    uses: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+
+def tools_available(
+    uses: tuple[tuple[str, tuple[str, ...]], ...], extensions: dict[str, RuntimeExtensionDetails]
+) -> bool:
+    for route, required in uses:
+        matches = [
+            value for name, value in extensions.items() if value.binding_id and name == f"{route}@{value.binding_id}"
+        ]
+        if len(matches) != 1 or not set(required).issubset(matches[0].tools):
+            return False
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +88,7 @@ class EffectivePluginStatus:
     installation: InstallationRecord
     activation: ActivationRecord | None
     status: str  # active | inactive | masked | blocked | corrupted
+    payload_dir: Path = field(default_factory=Path, repr=False)
     active_grants: tuple[GrantRecord, ...] = ()
     effective_settings: dict[str, Any] = field(default_factory=dict)
     bindings: dict[str, Any] = field(default_factory=dict)
@@ -414,7 +429,7 @@ def resolve_scope_view(
             pin = _component_pin(execution_scope, inst, grant, comp.data_format)
             text = comp.text
             if text is None:
-                if comp.kind in ("agent", "model") and grant in bound:
+                if comp.kind in ("agent", "model", "hook") and grant in bound:
                     active_grants.append(grant)
                 continue
             if comp.kind == "skill":
@@ -434,6 +449,9 @@ def resolve_scope_view(
                     ManagedShortcutEntry(
                         alias=comp.alias or comp.local_id,
                         shortcut_path=payload_dir / comp.path,
+                        uses=tuple(
+                            (f"{plugin_id}:{item['ref']}", tuple(item["tools"])) for item in comp.raw.get("uses", ())
+                        ),
                         content=text.content,
                         description=text.description,
                         pin=pin,
@@ -451,6 +469,7 @@ def resolve_scope_view(
                 bindings=graph,
                 manifest=manifest if bound else None,
                 binding_grants=tuple(bound),
+                payload_dir=payload_dir,
                 active_grants=tuple(active_grants),
                 effective_settings=effective_settings,
                 diagnostics=tuple(plugin_diags),
@@ -476,6 +495,7 @@ def verify_managed_admission(
     skill_pins: tuple[ManagedComponentPin, ...] | None,
     shortcut_pin: ManagedComponentPin | None,
     admission: Admission | None = None,
+    extensions: dict[str, RuntimeExtensionDetails] | None = None,
 ) -> bool:
     """Compare this build with live discovery, including an initially empty skill selection.
 
@@ -507,7 +527,9 @@ def verify_managed_admission(
             except ValueError:
                 return False
         view = resolve_scope_view(config_dir, state, scope.scope_key, include=requested)
-        if shortcut_pin is not None and not any(entry.pin == shortcut_pin for entry in view.shortcuts):
+        if shortcut_pin is not None and not any(
+            entry.pin == shortcut_pin and tools_available(entry.uses, extensions or {}) for entry in view.shortcuts
+        ):
             return False
         if skill_pins is not None and tuple(entry.pin for entry in view.skills) != skill_pins:
             return False

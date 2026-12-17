@@ -42,7 +42,15 @@ class ExtensionToolHooks:
     before: tuple[BoundToolHook, ...] = ()
     after: tuple[BoundToolHook, ...] = ()
 
-    async def check_call(self, operation: HookOperation, *, name: str, kind: str, call_id: str) -> str | None:
+    async def check_call(
+        self,
+        operation: HookOperation,
+        *,
+        name: str,
+        kind: str,
+        call_id: str,
+        target_binding_id: str | None = None,
+    ) -> str | None:
         """Pass the call's current version through each before hook; why it must not run, or None.
 
         A hook's new arguments become the operation's next version, which the
@@ -55,7 +63,14 @@ class ExtensionToolHooks:
             arguments = _json_form(operation.arguments())
             if arguments is None:
                 return _denied(hook, "its arguments are not JSON")
-            call = ToolCall(name=name, kind=kind, call_id=call_id, arguments=arguments, context=hook.tool_context())
+            call = ToolCall(
+                name=name,
+                kind=kind,
+                call_id=call_id,
+                arguments=arguments,
+                context=hook.tool_context(),
+                target_binding_id=target_binding_id,
+            )
             try:
                 replacement = await _run(hook, call)
             except ToolError as exc:
@@ -78,35 +93,58 @@ class ExtensionToolHooks:
         return None
 
     async def review_result(
-        self, *, name: str, kind: str, call_id: str, arguments: dict[str, Any], result: ToolResult
+        self,
+        *,
+        name: str,
+        kind: str,
+        call_id: str,
+        arguments: dict[str, Any],
+        result: ToolResult,
+        target_binding_id: str | None = None,
     ) -> str | None:
         """The text the model reads once each after hook saw the result; None when none of them changed it."""
         text: str | None = None
+        withheld = False
         for hook in self.after:
             current = result.text if text is None else text
             # Each hook its own copy: one that edits it changes nothing for the next.
             shown = _json_form(arguments) or {}
-            call = ToolCall(name=name, kind=kind, call_id=call_id, arguments=shown, context=hook.tool_context())
+            call = ToolCall(
+                name=name,
+                kind=kind,
+                call_id=call_id,
+                arguments=shown,
+                context=hook.tool_context(),
+                target_binding_id=target_binding_id,
+            )
             seen = ToolResult(
-                text=current, failed=result.failed, rejected=result.rejected, duration_ms=result.duration_ms
+                text=current,
+                failed=result.failed,
+                rejected=result.rejected,
+                duration_ms=result.duration_ms,
+                image_count=0 if withheld else result.image_count,
             )
             try:
                 replacement = await _run(hook, call, seen)
             except _HookFailed as failure:
+                withheld = True
                 text = _withheld(hook, failure.reason)
                 continue
             except ToolError:
-                _log_failure(hook, "raised", "ToolError", exc_info=True)
+                _log_failure(hook, "raised", "ToolError")
+                withheld = True
                 text = _withheld(hook, "ToolError")
                 continue
-            if replacement is None:
+            if replacement is None or withheld:
                 continue
             if not isinstance(replacement, str):
                 _log_failure(hook, "returned", _returned(replacement))
+                withheld = True
                 text = _withheld(hook, f"it returned {_returned(replacement)}, not text")
                 continue
             # A lone surrogate (a POSIX file name that is not UTF-8) cannot be sent to the model as is.
             text = surrogate_safe_text(replacement)
+            withheld = not text
         return text
 
 
@@ -133,7 +171,7 @@ async def _run(hook: BoundToolHook, call: ToolCall, *args: Any) -> Any:
             _log_failure(hook, "timed out", reason)
         else:
             reason = type(exc).__name__
-            _log_failure(hook, "raised", reason, exc_info=True)
+            _log_failure(hook, "raised", reason, exc_info=not args)
         raise _HookFailed(reason) from exc
 
 

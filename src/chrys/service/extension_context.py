@@ -19,7 +19,7 @@ from chrys.foundation.trajectory.metadata import read_analytics_item_id, read_op
 from chrys.kernel.compaction import included_messages
 from chrys.kernel.context_plan import ContextPlan, Key, Target
 from chrys.kernel.evidence import message_source
-from chrys.service.extension_events import HostedProjection, _proposal, _text
+from chrys.service.extension_events import HostedProjection, _proposal, _text, hosted_status, request_result_facts
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -68,7 +68,14 @@ def _snapshot(
             calls.append(proposal)
         if pair := hosted.results.get(position):
             call, view = pair
-            results.append(RequestResult(call.call_id, call.execution_id, view.result_text))
+            results.append(
+                RequestResult(
+                    call.call_id,
+                    call.execution_id,
+                    view.result_text,
+                    status=hosted_status(view.status),
+                )
+            )
             continue
         if proposal is not None:
             continue
@@ -86,7 +93,12 @@ def _snapshot(
             calls.append(call)
         elif item.type == "function_result":
             results.append(
-                RequestResult(item.call_id or "", read_operation_id(item.additional_properties), _text(item))
+                RequestResult(
+                    item.call_id or "",
+                    read_operation_id(item.additional_properties),
+                    _text(item),
+                    **request_result_facts(item),
+                )
             )
     if isinstance(typed, str) and message.role == "user":
         # Command expansion shares provenance with host reminders. Expose only the typed command.
