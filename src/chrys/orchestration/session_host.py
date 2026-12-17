@@ -535,6 +535,16 @@ class ChrysSessionHost:
         if not self._profile_name:
             error_message = "profile_name is required to start a new session."
             raise ValueError(error_message)
+        if self._surface in (SessionSurface.CLI, SessionSurface.TUI) and ":agent/" in self._profile_name:
+            from chrys.service.plugins.runtime import discover_profiles
+
+            workspace = self._launch_workspace()
+            await asyncio.to_thread(
+                discover_profiles,
+                workspace.primary_cwd if workspace else Path.cwd(),
+                self._agent_registry,
+                self._model_registry,
+            )
         profile = self._resolve_profile(self._profile_name)
         self._profile_name = profile.name
         if self._engine.session_id is not None:
@@ -555,7 +565,7 @@ class ChrysSessionHost:
             error_message = "session_id is required to restore a session."
             raise ValueError(error_message)
         self._load_registries_if_needed()
-        if self._profile_name:
+        if self._profile_name and ":agent/" not in self._profile_name:
             self._profile_name = self._resolve_profile(self._profile_name).name
         await self._engine.prepare()
         # Promote a requested short id to the canonical id used by restore events and future idempotent starts.
